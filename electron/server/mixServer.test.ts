@@ -131,10 +131,10 @@ describe("服务器任务音频管线恢复", () => {
     expect(resolveRestoredAudioPipelineVersion({ audioPipelineVersion: 9 })).toBe(9);
   });
 
-  it("新任务删除旧客户端残留的统一响度字段并固定使用 v10", () => {
+  it("新任务删除旧客户端残留的统一响度字段并固定使用 v11", () => {
     const legacy = { ...projectConfig(path.join(os.tmpdir(), "mix-work", "projects", "legacy")), normalizeLoudness: true };
     const prepared = prepareServerJobConfig(legacy);
-    expect(prepared.audioPipelineVersion).toBe(10);
+    expect(prepared.audioPipelineVersion).toBe(11);
     expect(prepared).not.toHaveProperty("normalizeLoudness");
   });
 });

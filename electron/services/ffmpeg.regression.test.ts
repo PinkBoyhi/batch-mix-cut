@@ -140,7 +140,7 @@ describe("export integrity and user controls", () => {
 
     expect(Math.abs(sourceOnly - mixed)).toBeLessThan(1);
   });
-  it("does not add automatic gain in the final audio limiter", async () => {
+  it("does not apply an automatic limiter to new local audio", async () => {
     const bgm = path.join(dir, "background.m4a");
     const processed = path.join(dir, "processed.wav");
     await makeStereoAudio(bgm, 10);
@@ -151,10 +151,13 @@ describe("export integrity and user controls", () => {
 
     expect(output - inputBgm).toBeLessThanOrEqual(0.2);
     expect(output - inputBgm).toBeGreaterThan(-0.5);
+    expect(buildFinalAudioFilterChain()).not.toContain("alimiter");
   });
-  it("keeps the legacy limiter for a persisted v8 server task", () => {
+  it("keeps the matching legacy limiter for persisted v8-v10 server tasks", () => {
     expect(buildFinalAudioFilterChain(8)).toContain("alimiter=limit=0.95,");
     expect(buildFinalAudioFilterChain(8)).not.toContain("level=false");
+    expect(buildFinalAudioFilterChain(10)).toContain("alimiter=limit=0.95:level=false");
+    expect(buildFinalAudioFilterChain(11)).not.toContain("alimiter");
   });
   it("keeps an existing output intact", async () => {
     const source = path.join(dir, "source.mp4"); await makeVideo(source);

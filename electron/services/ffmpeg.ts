@@ -607,14 +607,16 @@ function clampGain(value: number): number {
 
 export function buildFinalAudioFilterChain(audioPipelineVersion?: number): string {
   const preserveLegacyAutoLevel = audioPipelineVersion !== undefined && audioPipelineVersion < 9;
+  const preserveLegacyLimiter = audioPipelineVersion !== undefined && audioPipelineVersion < 11;
   const filters = [
     "aresample=async=1:first_pts=0",
-    // FFmpeg enables alimiter's auto-level compensation by default. That
-    // raises every signal by 1 / 0.95 even when loudness normalization is
-    // disabled. New tasks keep peak protection without adding gain. Persisted
-    // v8 tasks retain their original behavior so one batch stays consistent
-    // if the server is upgraded while that task is paused.
-    preserveLegacyAutoLevel ? "alimiter=limit=0.95" : "alimiter=limit=0.95:level=false",
+    // A limiter still changes the user's requested source/BGM gain whenever
+    // their summed peaks cross its threshold. New local exports and v11 server
+    // tasks therefore keep only the explicit volume controls. Persisted v8-v10
+    // tasks retain their original filter so a paused batch stays consistent.
+    preserveLegacyLimiter
+      ? (preserveLegacyAutoLevel ? "alimiter=limit=0.95" : "alimiter=limit=0.95:level=false")
+      : undefined,
     "aformat=sample_fmts=fltp:sample_rates=44100:channel_layouts=stereo"
   ].filter(Boolean);
   return filters.join(",");

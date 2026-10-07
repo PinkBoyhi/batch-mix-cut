@@ -21,7 +21,7 @@ import { WorkflowMonitorClient } from "./workflowMonitorClient.js";
 
 const CONFIG_FILE = "remote-mix-server.json";
 const DEFAULT_SERVER_URL = "http://10.0.0.133:8787";
-const MIN_SERVER_AUDIO_PIPELINE_VERSION = 10;
+const MIN_SERVER_AUDIO_PIPELINE_VERSION = 11;
 const MIN_SERVER_COMBINATION_PIPELINE_VERSION = 4;
 const MIN_SERVER_VIDEO_PIPELINE_VERSION = 1;
 const REQUEST_TIMEOUT_MS = 20_000;

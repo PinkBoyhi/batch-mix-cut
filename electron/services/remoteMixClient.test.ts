@@ -160,7 +160,7 @@ describe("toRemoteAsset", () => {
     const server = http.createServer((request, response) => {
       if (request.url === "/health") {
         response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 10, combinationPipelineVersion: 4 }));
+        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 11, combinationPipelineVersion: 4 }));
         return;
       }
       if (request.url === "/api/auth/check" && request.headers["x-mix-token"] === "test-token") {
@@ -190,7 +190,7 @@ describe("toRemoteAsset", () => {
     const server = http.createServer((request, response) => {
       if (request.url === "/health") {
         response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 10, combinationPipelineVersion: 4 }));
+        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 11, combinationPipelineVersion: 4 }));
         return;
       }
       if (request.url === "/api/auth/check" && request.headers["x-mix-token"] === "task-a-token") {
@@ -222,7 +222,7 @@ describe("toRemoteAsset", () => {
     const server = http.createServer((request, response) => {
       if (request.url === "/health") {
         response.writeHead(200, { "content-type": "application/json" });
-        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 10, combinationPipelineVersion: 3 }));
+        response.end(JSON.stringify({ ok: true, workspaceRoot: "/tmp/mix-work", audioPipelineVersion: 11, combinationPipelineVersion: 3 }));
         return;
       }
       if (request.url === "/api/auth/check" && request.headers["x-mix-token"] === "test-token") {
