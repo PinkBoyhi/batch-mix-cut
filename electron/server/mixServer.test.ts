@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MixProjectConfig, WorkflowRecord } from "../../src/shared/types.js";
-import { cleanupExpiredProjects, consumesConcurrencySlot, describeQueuePosition, findRunnableProjectIndex, prepareServerJobConfig, resolveCloudUploadVideos, resolveRestoredAudioPipelineVersion, shouldNotifyWorkflow, validateProjectIsolation } from "./mixServer.js";
+import { cleanupExpiredProjects, consumesConcurrencySlot, describeQueuePosition, findRunnableProjectIndex, isExpiredPausedJob, prepareServerJobConfig, resolveCloudUploadVideos, resolveRestoredAudioPipelineVersion, shouldNotifyWorkflow, validateProjectIsolation } from "./mixServer.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -105,6 +105,29 @@ describe("服务器并发项目隔离", () => {
     expect(consumesConcurrencySlot("idle")).toBe(false);
     expect(consumesConcurrencySlot("running")).toBe(true);
     expect(consumesConcurrencySlot("stopping")).toBe(true);
+  });
+
+  it("暂停超过24小时才会过期，并保留最初暂停时间", () => {
+    const now = Date.parse("2026-10-22T02:00:00.000Z");
+    const retention = 24 * 60 * 60 * 1000;
+    expect(isExpiredPausedJob(
+      { status: "paused", pausedAt: "2026-10-21T01:59:59.000Z" },
+      "2026-10-20T00:00:00.000Z",
+      retention,
+      now
+    )).toBe(true);
+    expect(isExpiredPausedJob(
+      { status: "paused", pausedAt: "2026-10-21T03:00:00.000Z" },
+      "2026-10-20T00:00:00.000Z",
+      retention,
+      now
+    )).toBe(false);
+    expect(isExpiredPausedJob(
+      { status: "running", pausedAt: "2026-10-20T00:00:00.000Z" },
+      "2026-10-20T00:00:00.000Z",
+      retention,
+      now
+    )).toBe(false);
   });
 
   it("允许素材和输出都位于当前项目目录", () => {

@@ -132,6 +132,7 @@ export interface BatchJobSnapshot {
   failures: JobFailure[];
   recoveryAction?: "resume_download";
   startedAt?: string;
+  pausedAt?: string;
   finishedAt?: string;
 }
 

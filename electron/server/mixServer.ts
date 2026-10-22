@@ -49,12 +49,13 @@ const maxUploadBytes = Number(process.env.MIX_SERVER_MAX_UPLOAD_MB ?? "20480") *
 const maxConcurrentJobs = Math.max(1, Number(process.env.MIX_SERVER_MAX_CONCURRENT_JOBS ?? "2") || 2);
 const minFreeBytes = Math.max(1, Number(process.env.MIX_SERVER_MIN_FREE_GB ?? "30") || 30) * 1024 * 1024 * 1024;
 const projectRetentionHours = readNonNegativeNumber(process.env.MIX_SERVER_PROJECT_RETENTION_HOURS, 24);
+const pausedJobRetentionHours = readNonNegativeNumber(process.env.MIX_SERVER_PAUSED_JOB_RETENTION_HOURS, 24);
 const projectCleanupIntervalMs = 60 * 60 * 1000;
 const accessToken = process.env.MIX_SERVER_TOKEN || randomBytes(24).toString("hex");
 const audioPipelineVersion = 11;
 const combinationPipelineVersion = 4;
 const videoPipelineVersion = 3;
-const jobRecoveryVersion = 2;
+const jobRecoveryVersion = 3;
 const jobs = new Map<string, ServerJob>();
 const workflowStore = new WorkflowStore(workspaceRoot);
 const jobStore = new ServerJobStore(workspaceRoot);
@@ -76,10 +77,27 @@ async function main(): Promise<void> {
   await fs.mkdir(path.join(workspaceRoot, "uploads"), { recursive: true });
   await fs.mkdir(path.join(workspaceRoot, "projects"), { recursive: true });
   const persistedJobs = await loadPersistedServerJobs();
+  const expiredPausedJobs = await expirePersistedPausedJobs(persistedJobs);
   const resumableWorkflowIds = persistedJobs
     .filter((record) => ["queued", "running", "paused"].includes(record.snapshot.status))
     .map((record) => record.workflowId);
   await workflowStore.initialize(new Set(resumableWorkflowIds));
+  for (const record of expiredPausedJobs) {
+    const message = describeExpiredPausedJob();
+    workflowStore.update(record.workflowId, {
+      stage: "stopped",
+      status: "stopped",
+      progress: {
+        current: record.snapshot.completed + record.snapshot.failed,
+        total: record.snapshot.total || record.config.maxCombinations,
+        unit: "videos",
+        message
+      },
+      succeededVideos: record.snapshot.completed,
+      failedVideos: record.snapshot.failed,
+      finishedAt: record.snapshot.finishedAt
+    });
+  }
   workflowStore.on("terminal", (record) => {
     if (!shouldNotifyWorkflow(record)) {
       workflowStore.setNotification(record.id, "disabled");
@@ -99,7 +117,7 @@ async function main(): Promise<void> {
   await restoreServerJobs(persistedJobs);
   await cleanupExpiredServerProjects();
   const cleanupTimer = setInterval(() => {
-    void cleanupExpiredServerProjects();
+    void expirePausedServerJobs().then(() => cleanupExpiredServerProjects());
   }, projectCleanupIntervalMs);
   cleanupTimer.unref();
   const updateWarmup = () => {
@@ -663,11 +681,16 @@ async function dispatchQueuedJobs(): Promise<void> {
         progress: { current: 0, total: 0, percent: 0, unit: "videos", message: "服务器已分配资源，正在启动混剪" }
       });
       try {
+        const restoredPausedAt = nextJob.restorePaused
+          ? nextJob.snapshot.pausedAt ?? nextJob.createdAt
+          : undefined;
         nextJob.snapshot = await nextJob.manager.start(nextJob.config, { resumeExistingOutputs: nextJob.resumeExistingOutputs });
         nextJob.resumeExistingOutputs = false;
         if (nextJob.restorePaused) {
           nextJob.restorePaused = false;
           nextJob.snapshot = await nextJob.manager.pause();
+          nextJob.snapshot = { ...nextJob.snapshot, pausedAt: restoredPausedAt };
+          queuePersistServerJob(nextJob);
         }
       } catch (error) {
         nextJob.snapshot = {
@@ -721,6 +744,50 @@ function countActiveJobs(): number {
 
 export function consumesConcurrencySlot(status: BatchJobSnapshot["status"]): boolean {
   return status === "running" || status === "stopping";
+}
+
+export function isExpiredPausedJob(
+  snapshot: Pick<BatchJobSnapshot, "status" | "pausedAt" | "startedAt">,
+  createdAt: string,
+  retentionMs: number,
+  now = Date.now()
+): boolean {
+  if (snapshot.status !== "paused" || retentionMs <= 0) return false;
+  const reference = Date.parse(snapshot.pausedAt ?? snapshot.startedAt ?? createdAt);
+  return Number.isFinite(reference) && now - reference >= retentionMs;
+}
+
+function describeExpiredPausedJob(): string {
+  return `任务暂停超过 ${pausedJobRetentionHours} 小时，服务器已自动结束；已有成片继续保留 ${projectRetentionHours} 小时`;
+}
+
+async function expirePersistedPausedJobs(records: PersistedServerJob[], now = Date.now()): Promise<PersistedServerJob[]> {
+  const expired: PersistedServerJob[] = [];
+  const retentionMs = pausedJobRetentionHours * 60 * 60 * 1000;
+  for (const record of records) {
+    if (!isExpiredPausedJob(record.snapshot, record.createdAt, retentionMs, now)) continue;
+    const finishedAt = new Date(now).toISOString();
+    record.snapshot = {
+      ...record.snapshot,
+      status: "idle",
+      currentCombinationId: undefined,
+      message: describeExpiredPausedJob(),
+      finishedAt
+    };
+    await jobStore.save(record);
+    await fs.utimes(record.config.projectDir, now / 1000, now / 1000).catch(() => undefined);
+    expired.push(record);
+  }
+  return expired;
+}
+
+async function expirePausedServerJobs(now = Date.now()): Promise<void> {
+  const retentionMs = pausedJobRetentionHours * 60 * 60 * 1000;
+  for (const job of jobs.values()) {
+    if (!isExpiredPausedJob(job.snapshot, job.createdAt, retentionMs, now)) continue;
+    await fs.utimes(job.config.projectDir, now / 1000, now / 1000).catch(() => undefined);
+    await job.manager.stop(describeExpiredPausedJob());
+  }
 }
 
 function findActiveJobForProject(projectKey: string, excludedJobId: string): ServerJob | undefined {

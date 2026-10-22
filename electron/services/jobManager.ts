@@ -23,6 +23,7 @@ export class JobManager extends EventEmitter {
   private failedCombinationIds = new Set<string>();
   private currentExport?: ExportHandle;
   private stopped = false;
+  private stopMessage = "任务已停止";
   private paused = false;
   private running = false;
 
@@ -54,6 +55,7 @@ export class JobManager extends EventEmitter {
     const recoveredCount = this.combinations.length - pendingCombinations.length;
     this.failedCombinationIds.clear();
     this.stopped = false;
+    this.stopMessage = "任务已停止";
     this.paused = false;
     this.running = true;
     this.snapshot = {
@@ -82,6 +84,7 @@ export class JobManager extends EventEmitter {
         this.snapshot.message = "正在暂停，当前 FFmpeg 子任务会先完成";
       } else {
         this.snapshot.status = "paused";
+        this.snapshot.pausedAt = new Date().toISOString();
         this.snapshot.message = "任务已暂停";
       }
       this.emitUpdate();
@@ -93,15 +96,17 @@ export class JobManager extends EventEmitter {
     if (this.snapshot.status === "paused") {
       this.paused = false;
       this.snapshot.status = "running";
+      this.snapshot.pausedAt = undefined;
       this.snapshot.message = "任务已继续";
       this.emitUpdate();
     }
     return this.getSnapshot();
   }
 
-  async stop(): Promise<BatchJobSnapshot> {
+  async stop(message = "任务已停止"): Promise<BatchJobSnapshot> {
     if (this.running) {
       this.stopped = true;
+      this.stopMessage = message;
       this.paused = false;
       this.snapshot.status = "stopping";
       this.snapshot.message = "正在停止任务";
@@ -191,7 +196,7 @@ export class JobManager extends EventEmitter {
       this.snapshot.currentCombinationId = undefined;
       this.snapshot.finishedAt = new Date().toISOString();
       this.snapshot.status = this.stopped ? "idle" : "completed";
-      this.snapshot.message = this.stopped ? "任务已停止" : "批量任务已完成";
+      this.snapshot.message = this.stopped ? this.stopMessage : "批量任务已完成";
       this.emitUpdate();
     } catch (error) {
       this.running = false;
@@ -218,6 +223,7 @@ export class JobManager extends EventEmitter {
     if (this.paused && !this.stopped && this.snapshot.status !== "paused") {
       this.snapshot.status = "paused";
       this.snapshot.currentCombinationId = undefined;
+      this.snapshot.pausedAt = new Date().toISOString();
       this.snapshot.message = "任务已暂停";
       this.emitUpdate();
     }
