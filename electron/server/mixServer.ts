@@ -747,13 +747,16 @@ export function consumesConcurrencySlot(status: BatchJobSnapshot["status"]): boo
 }
 
 export function isExpiredPausedJob(
-  snapshot: Pick<BatchJobSnapshot, "status" | "pausedAt" | "startedAt">,
+  snapshot: Pick<BatchJobSnapshot, "status" | "pausedAt">,
   createdAt: string,
   retentionMs: number,
   now = Date.now()
 ): boolean {
   if (snapshot.status !== "paused" || retentionMs <= 0) return false;
-  const reference = Date.parse(snapshot.pausedAt ?? snapshot.startedAt ?? createdAt);
+  // Older persisted jobs did not store pausedAt, and their startedAt value was
+  // rewritten on every server recovery. Fall back to the immutable createdAt
+  // so a restart cannot make a month-old pause look new.
+  const reference = Date.parse(snapshot.pausedAt ?? createdAt);
   return Number.isFinite(reference) && now - reference >= retentionMs;
 }
 

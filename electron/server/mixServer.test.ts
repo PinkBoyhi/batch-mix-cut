@@ -128,6 +128,12 @@ describe("服务器并发项目隔离", () => {
       retention,
       now
     )).toBe(false);
+    expect(isExpiredPausedJob(
+      { status: "paused" },
+      "2026-09-21T00:00:00.000Z",
+      retention,
+      now
+    )).toBe(true);
   });
 
   it("允许素材和输出都位于当前项目目录", () => {
