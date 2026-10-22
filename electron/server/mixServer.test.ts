@@ -3,7 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import type { MixProjectConfig, WorkflowRecord } from "../../src/shared/types.js";
-import { cleanupExpiredProjects, describeQueuePosition, findRunnableProjectIndex, prepareServerJobConfig, resolveCloudUploadVideos, resolveRestoredAudioPipelineVersion, shouldNotifyWorkflow, validateProjectIsolation } from "./mixServer.js";
+import { cleanupExpiredProjects, consumesConcurrencySlot, describeQueuePosition, findRunnableProjectIndex, prepareServerJobConfig, resolveCloudUploadVideos, resolveRestoredAudioPipelineVersion, shouldNotifyWorkflow, validateProjectIsolation } from "./mixServer.js";
 
 const temporaryDirectories: string[] = [];
 
@@ -97,6 +97,14 @@ describe("服务器并发项目隔离", () => {
   it("跳过与运行槽位相同的项目，选择另一个项目", () => {
     expect(findRunnableProjectIndex(["project-a", "project-b"], new Set(["project-a"]))).toBe(1);
     expect(findRunnableProjectIndex(["project-a", "project-a"], new Set(["project-a"]))).toBe(-1);
+  });
+
+  it("暂停任务释放并发位，运行中和停止中的任务继续占位", () => {
+    expect(consumesConcurrencySlot("paused")).toBe(false);
+    expect(consumesConcurrencySlot("completed")).toBe(false);
+    expect(consumesConcurrencySlot("idle")).toBe(false);
+    expect(consumesConcurrencySlot("running")).toBe(true);
+    expect(consumesConcurrencySlot("stopping")).toBe(true);
   });
 
   it("允许素材和输出都位于当前项目目录", () => {

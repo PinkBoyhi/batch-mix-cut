@@ -49,3 +49,27 @@ it("does not count user cancellation as an export failure", async () => {
   await manager.start(config); await manager.stop();
   const result = await done; expect(result.status).toBe("idle"); expect(result.failed).toBe(0); expect(exportVideo).not.toHaveBeenCalled();
 });
+
+it("only reports paused after the in-flight export has finished", async () => {
+  let finishExport: (() => void) | undefined;
+  vi.mocked(exportVideo).mockImplementationOnce(() => ({
+    promise: new Promise<void>((resolve) => { finishExport = resolve; }),
+    cancel: vi.fn()
+  }));
+  const manager = new JobManager();
+  await manager.start(config);
+  await vi.waitFor(() => expect(exportVideo).toHaveBeenCalledTimes(1));
+
+  const pausing = await manager.pause();
+  expect(pausing.status).toBe("running");
+  expect(pausing.message).toContain("正在暂停");
+
+  const paused = new Promise<BatchJobSnapshot>((resolve) => {
+    manager.on("update", (snapshot) => {
+      if (snapshot.status === "paused") resolve(snapshot);
+    });
+  });
+  finishExport?.();
+  await expect(paused).resolves.toMatchObject({ status: "paused", completed: 1 });
+  await manager.stop();
+});

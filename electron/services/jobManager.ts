@@ -75,8 +75,15 @@ export class JobManager extends EventEmitter {
   async pause(): Promise<BatchJobSnapshot> {
     if (this.snapshot.status === "running") {
       this.paused = true;
-      this.snapshot.status = "paused";
-      this.snapshot.message = "任务已暂停，当前 FFmpeg 子任务会先完成";
+      // Do not report the job as safely paused while FFmpeg is still encoding
+      // the current item. The server releases a concurrency slot only after it
+      // receives the real paused state.
+      if (this.currentExport) {
+        this.snapshot.message = "正在暂停，当前 FFmpeg 子任务会先完成";
+      } else {
+        this.snapshot.status = "paused";
+        this.snapshot.message = "任务已暂停";
+      }
       this.emitUpdate();
     }
     return this.getSnapshot();
@@ -208,6 +215,12 @@ export class JobManager extends EventEmitter {
   }
 
   private async waitWhilePaused(): Promise<void> {
+    if (this.paused && !this.stopped && this.snapshot.status !== "paused") {
+      this.snapshot.status = "paused";
+      this.snapshot.currentCombinationId = undefined;
+      this.snapshot.message = "任务已暂停";
+      this.emitUpdate();
+    }
     while (this.paused && !this.stopped) {
       await new Promise((resolve) => setTimeout(resolve, 300));
     }

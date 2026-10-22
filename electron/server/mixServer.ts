@@ -54,7 +54,7 @@ const accessToken = process.env.MIX_SERVER_TOKEN || randomBytes(24).toString("he
 const audioPipelineVersion = 11;
 const combinationPipelineVersion = 4;
 const videoPipelineVersion = 3;
-const jobRecoveryVersion = 1;
+const jobRecoveryVersion = 2;
 const jobs = new Map<string, ServerJob>();
 const workflowStore = new WorkflowStore(workspaceRoot);
 const jobStore = new ServerJobStore(workspaceRoot);
@@ -321,6 +321,9 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
         return;
       }
       job.snapshot = await job.manager.pause();
+      if (job.snapshot.status === "paused") {
+        await dispatchQueuedJobs();
+      }
       sendJson(response, 200, { ok: true, snapshot: job.snapshot });
       return;
     }
@@ -328,6 +331,15 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
     if (request.method === "POST" && action === "resume") {
       if (!job.started) {
         sendJson(response, 200, { ok: true, snapshot: job.snapshot });
+        return;
+      }
+      const blockingJob = findActiveJobForProject(job.projectKey, job.id);
+      if (blockingJob) {
+        sendJson(response, 409, { ok: false, error: "同一项目已有任务正在混剪，请等待该任务完成后再继续" });
+        return;
+      }
+      if (countActiveJobs() >= maxConcurrentJobs) {
+        sendJson(response, 409, { ok: false, error: "服务器并发位已满，暂停任务尚未恢复；请等待其他任务完成后重试" });
         return;
       }
       job.snapshot = await job.manager.resume();
@@ -512,6 +524,7 @@ function registerServerJob(job: ServerJob): void {
   let loggedFailureCount = job.snapshot.failures.length;
   jobs.set(job.id, job);
   job.manager.on("update", (snapshot: BatchJobSnapshot) => {
+    const previousStatus = job.snapshot.status;
     job.snapshot = snapshot;
     syncWorkflowFromJob(job, snapshot);
     queuePersistServerJob(job);
@@ -522,6 +535,9 @@ function registerServerJob(job: ServerJob): void {
     }
     if (isTerminalStatus(snapshot.status)) {
       console.log(`服务器任务结束：${job.id}，完成 ${snapshot.completed}，失败 ${snapshot.failed}，${snapshot.message}`);
+      void dispatchQueuedJobs();
+    } else if (snapshot.status === "paused" && previousStatus !== "paused") {
+      console.log(`服务器任务已暂停并释放并发位：${job.id}`);
       void dispatchQueuedJobs();
     }
   });
@@ -700,7 +716,20 @@ export function findRunnableProjectIndex(queuedProjectKeys: readonly string[], a
 }
 
 function countActiveJobs(): number {
-  return Array.from(jobs.values()).filter((job) => job.started && !isTerminalStatus(job.snapshot.status)).length;
+  return Array.from(jobs.values()).filter((job) => job.started && consumesConcurrencySlot(job.snapshot.status)).length;
+}
+
+export function consumesConcurrencySlot(status: BatchJobSnapshot["status"]): boolean {
+  return status === "running" || status === "stopping";
+}
+
+function findActiveJobForProject(projectKey: string, excludedJobId: string): ServerJob | undefined {
+  return Array.from(jobs.values()).find((job) =>
+    job.id !== excludedJobId
+    && job.projectKey === projectKey
+    && job.started
+    && consumesConcurrencySlot(job.snapshot.status)
+  );
 }
 
 function countQueuedJobs(): number {
