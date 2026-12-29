@@ -50,7 +50,9 @@ export class WorkflowStore extends EventEmitter {
     const now = new Date().toISOString();
     let changed = false;
     for (const [id, record] of this.records) {
-      if (record.status === "active" && !resumableWorkflowIds.has(id)) {
+      // 本地混剪、回传和云端导入由客户端跟踪，不在服务器混剪队列里。
+      const serverMix = record.executionTarget === "server" && (record.stage === "queued" || record.stage === "mixing");
+      if (serverMix && record.status === "active" && !record.finishedAt && !resumableWorkflowIds.has(id)) {
         const next: WorkflowRecord = {
           ...record,
           stage: "interrupted",

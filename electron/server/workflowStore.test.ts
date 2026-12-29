@@ -73,6 +73,29 @@ describe("WorkflowStore", () => {
     expect(restarted.get(record.id)).toMatchObject({ stage: "mixing", status: "active", progress: { current: 2, total: 6 } });
   });
 
+  it("重启只中断丢失的服务器混剪，不将客户端跟踪阶段和已结束的旧任务误报为中断", async () => {
+    const root = await fs.mkdtemp(path.join(os.tmpdir(), "workflow-ownership-"));
+    tempDirs.push(root);
+    const store = new WorkflowStore(root);
+    await store.initialize();
+    for (const stage of ["asset_transfer", "mixing", "output_download", "cloud_upload", "cloud_processing"] as const) {
+      const { id } = store.create({ displayName: stage, executionTarget: stage === "mixing" ? "local" : "server", exportTarget: "both" });
+      store.update(id, { stage });
+    }
+    const old = store.create({ displayName: "旧任务", executionTarget: "server", exportTarget: "local" });
+    store.update(old.id, { stage: "stopped", status: "stopped" });
+    store.update(old.id, { stage: "mixing", status: "active" });
+    const tracked = store.list("active");
+    const queued = store.create({ displayName: "丢失的排队任务", executionTarget: "server", exportTarget: "local" });
+    store.update(queued.id, { stage: "queued" });
+    await store.flush();
+
+    const restarted = new WorkflowStore(root);
+    await restarted.initialize();
+    expect(restarted.list("active")).toEqual(tracked);
+    expect(restarted.list("interrupted").map((item) => item.id)).toEqual([queued.id]);
+  });
+
   it("不会把任意额外字段写入任务记录", async () => {
     const root = await fs.mkdtemp(path.join(os.tmpdir(), "workflow-sanitize-"));
     tempDirs.push(root);
