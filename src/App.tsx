@@ -1,6 +1,8 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   AlertTriangle,
+  ChevronLeft,
+  ChevronRight,
   CheckCircle2,
   Cloud,
   Download,
@@ -16,6 +18,8 @@ import {
   Plus,
   RotateCcw,
   Save,
+  Shuffle,
+  ShieldCheck,
   Search,
   Square,
   Trash2,
@@ -36,7 +40,12 @@ import type {
   CloudNameMode,
   CloudLocalUploadVideo,
   CloudPublishMode,
+  CloudPublishRun,
   CloudPublishProfile,
+  CloudPublishProfileInput,
+  CloudQueueRow,
+  CloudUploadTask,
+  CloudUploadTaskSummary,
   CloudSettingsView,
   CloudVideo,
   CloudVideoLabel,
@@ -104,13 +113,10 @@ function isTaskInProgress(status: JobStatus): boolean {
   return ["queued", "running", "paused", "stopping"].includes(status);
 }
 
-interface CloudImportRow {
-  localPath: string;
-  videoName: string;
-  url: string;
-  thirdId: string;
-  submitted?: boolean;
-  uploadError?: string;
+type CloudImportRow = CloudQueueRow;
+
+function heldForReview(row: CloudQueueRow): boolean {
+  return Boolean(row.fileError || (row.reviewIssues?.length && !row.approved));
 }
 
 interface CloudBatchProgress {
@@ -131,12 +137,14 @@ interface TaskTab {
   id: string;
   title: string;
   status: JobStatus;
+  restoreId?: string;
 }
 
 interface TaskWorkspaceProps {
   taskId: string;
   active: boolean;
-  onCreateTaskTab: () => void;
+  onCreateTaskTab: (restoreId?: string) => void;
+  restoreId?: string;
   onTaskTitleChange: (taskId: string, title: string) => void;
   onTaskStatusChange: (taskId: string, status: JobStatus) => void;
 }
@@ -146,10 +154,11 @@ export default function App() {
   const [activeTabId, setActiveTabId] = useState(() => tabs[0].id);
   const [nextTaskNumber, setNextTaskNumber] = useState(2);
 
-  function createTaskTab() {
+  function createTaskTab(restoreId?: string) {
     const newTab: TaskTab = {
       id: createTaskId(),
       title: `任务 ${nextTaskNumber}`,
+      restoreId,
       status: "idle"
     };
     setTabs((currentTabs) => [...currentTabs, newTab]);
@@ -231,7 +240,7 @@ export default function App() {
             );
           })}
         </div>
-        <button className="task-tab-add" onClick={createTaskTab} title="新建任务标签" type="button">
+        <button className="task-tab-add" onClick={() => createTaskTab()} title="新建任务标签" type="button">
           <Plus size={18} />
         </button>
       </nav>
@@ -240,6 +249,7 @@ export default function App() {
           <TaskWorkspace
             active={tab.id === activeTabId}
             key={tab.id}
+            restoreId={tab.restoreId}
             onCreateTaskTab={createTaskTab}
             onTaskStatusChange={updateTaskStatus}
             onTaskTitleChange={updateTaskTitle}
@@ -253,6 +263,7 @@ export default function App() {
 
 function TaskWorkspace({
   taskId,
+  restoreId,
   active,
   onCreateTaskTab,
   onTaskTitleChange,
@@ -279,6 +290,15 @@ function TaskWorkspace({
   const [cloudPhone, setCloudPhone] = useState("");
   const [cloudStatus, setCloudStatus] = useState<string | undefined>();
   const [cloudBusy, setCloudBusy] = useState(false);
+  const [uploadTasks, setUploadTasks] = useState<CloudUploadTaskSummary[]>([]);
+  const [queue, setQueue] = useState<{ id: string; title: string; account: string; outputDir: string }>();
+  const [queueError, setQueueError] = useState("");
+  const restoreStarted = useRef(false);
+  const workspace = useRef<HTMLElement>(null);
+  const publishLock = useRef(false);
+  const lastCloudWait = useRef("");
+  const [ledgerWarning, setLedgerWarning] = useState<string>();
+  const [ledgerAccount, setLedgerAccount] = useState<string>();
   const [cloudUploadPauseState, setCloudUploadPauseState] = useState<CloudUploadPauseState>("idle");
   const [cloudVideos, setCloudVideos] = useState<CloudVideo[]>([]);
   const [cloudVideoTotal, setCloudVideoTotal] = useState(0);
@@ -292,6 +312,7 @@ function TaskWorkspace({
   });
   const [cloudTargetSlot, setCloudTargetSlot] = useState("A");
   const [cloudImportRows, setCloudImportRows] = useState<CloudImportRow[]>([]);
+  const rowPositions = useMemo(() => new Map(cloudImportRows.map((row, index) => [row.localPath, index])), [cloudImportRows]);
   const [cloudPublicUrlPrefix, setCloudPublicUrlPrefix] = useState("");
   const [cloudUrlBatch, setCloudUrlBatch] = useState("");
   const [autoCloudImportJobId, setAutoCloudImportJobId] = useState<string | undefined>();
@@ -328,6 +349,33 @@ function TaskWorkspace({
   const cloudUserReady = Boolean(cloudSettings.accountKey);
   const completedRunKey = `${job.id}:${job.startedAt ?? ""}`;
   const cloudLedgerPaths = JSON.stringify(cloudImportRows.map((row) => row.localPath));
+  const legacyServer = mixExecutionTarget === "server" && remoteMixSettings.combinationPipelineVersion === 4;
+  const boundAccount = queue?.account || ledgerAccount;
+  const queueAccountChanged = Boolean(boundAccount && boundAccount !== cloudSettings.accountKey);
+  const ledgerReadKey = completedRunKey + ":" + (boundAccount || cloudSettings.accountKey);
+  const taskListGeneration = useRef(0);
+  const refreshTasks = useCallback(async () => {
+    const generation = ++taskListGeneration.current;
+    if (!api || !cloudSettings.accountKey) { setUploadTasks([]); return; }
+    try {
+      const tasks = await api.listUploadTasks(taskId);
+      if (generation === taskListGeneration.current) setUploadTasks(tasks);
+    } catch (err) {
+      if (generation === taskListGeneration.current) setQueueError(toMessage(err));
+    }
+  }, [api, cloudSettings.accountKey, taskId]);
+
+  useEffect(() => {
+    if (active) void refreshTasks();
+    return () => { taskListGeneration.current++; };
+  }, [active, refreshTasks]);
+
+  useEffect(() => {
+    if (restoreId && cloudUserReady && !restoreStarted.current) {
+      restoreStarted.current = true;
+      void restoreQueue(restoreId);
+    }
+  }, [restoreId, cloudUserReady]);
 
   useEffect(() => {
     if (!api) return;
@@ -342,7 +390,18 @@ function TaskWorkspace({
     if (!api) return;
     return api.onCloudProgress((update: CloudUploadProgress) => {
       if (update.taskId !== taskId) return;
-      setCloudStatus(formatCloudBatchProgress(update.message, cloudBatchProgress));
+      if (update.queueId && update.queueId !== queue?.id) return;
+      if (update.settledRows?.length) {
+        const settled = new Map(update.settledRows.map(row => [row.localPath, row]));
+        setCloudImportRows(rows => rows.map(row => settled.get(row.localPath) ?? row));
+        if (active && update.stage !== "processing") void refreshTasks();
+      }
+      if (update.requestId && !cloudImportRequestIds.includes(update.requestId)) return;
+      // A previous batch can finish processing while the next one is still transferring.
+      if (!update.requestId || (!publishLock.current && cloudImportRequestIds.length === 1 &&
+          cloudImportRows.every((row) => row.submitted))) {
+        setCloudStatus(formatCloudBatchProgress(update.message, cloudBatchProgress));
+      }
       if (update.stage === "paused") {
         setCloudUploadPauseState("paused");
       } else if (update.stage === "uploading") {
@@ -362,7 +421,7 @@ function TaskWorkspace({
         }))));
       }
     });
-  }, [api, cloudBatchProgress, taskId]);
+  }, [api, cloudBatchProgress, cloudImportRequestIds, cloudImportRows, taskId, queue?.id, active, refreshTasks]);
 
   useEffect(() => {
     const status = cloudBusy
@@ -435,7 +494,7 @@ function TaskWorkspace({
       !config?.outputDir ||
       job.status !== "completed" ||
       cloudRowsJobId !== completedRunKey ||
-      cloudLedgerReadyJobId === completedRunKey
+      cloudLedgerReadyJobId === ledgerReadKey || queueAccountChanged
     ) {
       return;
     }
@@ -445,8 +504,14 @@ function TaskWorkspace({
       .getCloudUploadLedger(config.outputDir, JSON.parse(cloudLedgerPaths) as string[])
       .then((entries) => {
         if (!cancelled) {
+          if (entries.some(entry => entry.legacy) && !window.confirm("检测到旧版上传记录，无法确认所属账号。确认来自当前账号并继续原批次吗？取消后将暂停自动发布。")) {
+            entries = entries.filter(entry => !entry.legacy);
+            setAutoCloudImportJobId(completedRunKey);
+            setLedgerWarning("旧版记录未导入，请核对云管家后再手动发布。");
+          }
+          if (entries.length) setLedgerAccount(cloudSettings.accountKey);
           setCloudImportRows((rows) => applyCloudUploadLedger(rows, entries));
-          setCloudLedgerReadyJobId(completedRunKey);
+          setCloudLedgerReadyJobId(ledgerReadKey);
           const requestIds = [...new Set(entries.map((entry) => entry.requestId).filter((requestId): requestId is string => Boolean(requestId)))];
           if (requestIds.length > 0) {
             setCloudImportRequestIds((current) => [...new Set([...current, ...requestIds])]);
@@ -465,10 +530,10 @@ function TaskWorkspace({
       setCloudLedgerLoading(false);
     };
     // Loading and restored row metadata must not cancel this request.
-  }, [api, cloudLedgerPaths, cloudRowsJobId, config?.outputDir, completedRunKey, job.status]);
+  }, [api, cloudLedgerPaths, cloudRowsJobId, config?.outputDir, completedRunKey, job.status, ledgerReadKey, queueAccountChanged]);
 
   useEffect(() => {
-    if (!config || job.status !== "completed" || cloudLedgerLoading || cloudBusy) {
+    if (!config || startingJob || job.status !== "completed" || cloudLedgerLoading || cloudBusy) {
       return;
     }
     const failedCombinationIds = new Set(job.failures.map((failure) => failure.combinationId));
@@ -476,14 +541,18 @@ function TaskWorkspace({
     const completedCombinations = exportedCombinations.filter((combination) => !failedCombinationIds.has(combination.id));
     const skippedCombinationCount = exportedCombinations.length - completedCombinations.length;
     const skippedSummary = skippedCombinationCount > 0 ? `；已跳过 ${skippedCombinationCount} 个失败组合` : "";
-    const generatedRows = buildCloudImportRows(completedCombinations, cloudPublicUrlPrefix);
     if (cloudRowsJobId !== completedRunKey) {
+      const reviews = new Map(job.qualityReviews?.map(review => [review.combinationId, review.issues]));
+      const generatedRows = buildCloudImportRows(completedCombinations, cloudPublicUrlPrefix).map((row, index) => ({
+        ...row, reviewIssues: reviews.get(completedCombinations[index].id)
+      }));
+      setQueue(undefined);
       setCloudRowsJobId(completedRunKey);
       setCloudImportRows(generatedRows);
       setCloudLedgerReadyJobId(undefined);
       return;
     }
-    if (cloudLedgerReadyJobId !== completedRunKey) {
+    if (cloudLedgerReadyJobId !== ledgerReadKey || queueAccountChanged) {
       return;
     }
     const rows = cloudImportRows;
@@ -502,34 +571,38 @@ function TaskWorkspace({
     if (autoCloudImportJobId === completedRunKey) {
       return;
     }
-    if (!cloudUserReady) {
-      setCloudStatus("混剪已完成；请先验证手机号匹配云管家身份，再上传到云管家。");
-      return;
-    }
-    if (!Number(cloudImportMeta.twoLevelTypeId)) {
-      setCloudStatus("混剪已完成；请先选择云管家二级分类，再上传到云管家。");
-      return;
-    }
-    if (!cloudSyncEnabled) {
-      setCloudStatus("混剪已完成；当前关闭了同步到云端，待你打开后再发布。");
-      return;
-    }
     const pendingRows = rows.filter((row) => !row.submitted);
     if (pendingRows.length === 0) {
       setCloudStatus(`混剪已完成${skippedSummary}；全部成片已提交云管家，可点击“查询结果”查看处理状态。`);
-      return;
-    }
-    if (!cloudSettings.hasUploadToken && pendingRows.some((row) => !row.url.trim())) {
-      setCloudStatus("混剪已完成；未获取上传授权，不能直传本地 mp4。可点击自动获取上传授权，或填写公网 URL 后提交导入。");
-      return;
-    }
-    if (cloudSettings.hasUploadToken || pendingRows.every((row) => row.url.trim())) {
       setAutoCloudImportJobId(completedRunKey);
-      void publishVideos(false, true);
       return;
     }
-    setCloudStatus("混剪已完成；未获取上传授权，不能直传本地 mp4。可点击自动获取上传授权，或填写公网 URL 后提交导入。");
+    let waitReason = "";
+    if (pendingRows.every(heldForReview)) waitReason = "等待质检复核或恢复原文件";
+    else if (pendingRows.some((row) => row.submissionUnconfirmed)) waitReason = "部分导入未确认，请核对云管家后手动发布";
+    else if (!cloudSyncEnabled) waitReason = "云端同步已关闭";
+    else if (!cloudUserReady) waitReason = "请先验证手机号匹配云管家身份";
+    else if (!Number(cloudImportMeta.twoLevelTypeId)) waitReason = "请先选择云管家二级分类";
+    else if (!cloudImportMeta.labelIds.trim()) waitReason = "请先选择云管家标签";
+    else if (!cloudSettings.hasUploadToken && pendingRows.some((row) => !heldForReview(row) && !row.url.trim())) waitReason = "请先获取上传授权";
+    if (waitReason) {
+      const message = `混剪已完成，${pendingRows.length} 条待发布：${waitReason}。`;
+      const key = completedRunKey + message;
+      if (lastCloudWait.current !== key) {
+        lastCloudWait.current = key;
+        setCloudStatus(message);
+        void api?.reportCloudWait(taskId, message).catch(() => undefined);
+        if (cloudUserReady && cloudSyncEnabled && !queue && !publishLock.current) {
+          void saveWaitingQueue();
+        }
+      }
+      return;
+    }
+    void publishVideos(false, true);
   }, [
+    api,
+    taskId,
+    startingJob,
     autoCloudImportJobId,
     cloudLedgerLoading,
     cloudBusy,
@@ -540,6 +613,8 @@ function TaskWorkspace({
     cloudPublicUrlPrefix,
     cloudImportRows,
     cloudLedgerReadyJobId,
+    ledgerReadKey,
+    queueAccountChanged,
     cloudRowsJobId,
     cloudSettings.hasUploadToken,
     cloudSyncEnabled,
@@ -549,6 +624,8 @@ function TaskWorkspace({
     config,
     completedRunKey,
     job.failures,
+    job.qualityReviews,
+    queue,
     job.status
   ]);
 
@@ -556,8 +633,14 @@ function TaskWorkspace({
   const hasActiveTask = ["queued", "running", "paused", "stopping"].includes(job.status);
   const canResumeRemoteDownload =
     activeMixExecutionTarget === "server" && job.status === "failed" && job.recoveryAction === "resume_download";
+  const requestedVersion = legacyServer ? 4 : 5;
+  useEffect(() => {
+    if (config && !hasActiveTask && !startingJob && !cloudBusy && config.combinationAlgorithmVersion !== requestedVersion) {
+      void applyConfig({ ...config, combinationAlgorithmVersion: requestedVersion });
+    }
+  }, [requestedVersion, config?.combinationAlgorithmVersion, hasActiveTask, startingJob, cloudBusy]);
   const canStart =
-    !!config &&
+    !!config && config.combinationAlgorithmVersion === requestedVersion &&
     combinations.length > 0 &&
     !hasActiveTask && !startingJob && !busy && !cloudBusy &&
     (mixExecutionTarget === "local" || (remoteMixSettings.ok === true && remoteMixSettings.hasToken));
@@ -575,6 +658,82 @@ function TaskWorkspace({
   const selectedOneLevelType = oneLevelTypes.find((item) => String(item.id) === cloudImportMeta.oneLevelTypeId);
   const twoLevelTypes = selectedOneLevelType?.children ?? cloudVideoTypes.filter((item) => item.level === 2);
   const flattenedLabels = useMemo(() => flattenSelectableCloudLabels(cloudVideoLabels), [cloudVideoLabels]);
+  const submittedCount = cloudImportRows.filter((row) => row.submitted).length;
+  const heldCount = cloudImportRows.filter(row => !row.submitted && heldForReview(row)).length;
+  const retryableCount = cloudImportRows.filter(row => row.finalStatus === "failed").length;
+  const successCount = cloudImportRows.filter(row => row.finalStatus === "success").length;
+  const cloudActions = (
+    <>
+      {retryableCount > 0 && (
+        <button className="secondary-inline" type="button" disabled={cloudBusy || queueAccountChanged}
+          onClick={() => void publishVideos(false, false, false, true)}>
+          <RotateCcw size={15} />补交失败项 ({retryableCount})
+        </button>
+      )}
+      {cloudUserReady && cloudImportRows.length > 0 && (
+        <button className="icon-command" title="保存上传任务" type="button" disabled={cloudBusy || queueAccountChanged || hasActiveTask || cloudLedgerLoading}
+          onClick={() => void saveWaitingQueue()}>
+          <Save size={16} />
+        </button>
+      )}
+    </>
+  );
+  const reviewRows = cloudImportRows.filter(row => row.fileError || row.reviewIssues?.length);
+  const qualityPanel = (reviewRows.length > 0 || (job.status === "completed" && job.qualityReviews)) && (
+    <section className="panel full quality-panel">
+      <div className="queue-heading">
+        <h2><ShieldCheck size={17} />成片质检</h2>
+        <strong className={heldCount ? "review-count" : "ok-count"}>
+          {heldCount ? `${heldCount} 条暂缓发布` : reviewRows.length ? "复核完成" : "未发现异常"}
+        </strong>
+      </div>
+      {reviewRows.length > 0 && (
+        <div className="quality-list">
+          {reviewRows.map(row => (
+            <div className="quality-row" key={row.localPath}>
+              <button title="预览待复核成片" className="icon-command" type="button"
+                disabled={Boolean(row.fileError)}
+                onClick={() => openVideoPreview(row.videoName, row.localPath, row.reviewIssues?.join("、"))}>
+                <Eye size={16} />
+              </button>
+              <span title={row.localPath}>{basename(row.localPath)}</span>
+              <span>{row.fileError || row.reviewIssues?.join("、")}</span>
+              {row.submitted ? <span>已提交</span> : !row.fileError &&
+                <label className="review-toggle">
+                  <input type="checkbox" disabled={cloudBusy || hasActiveTask || queueAccountChanged}
+                    checked={Boolean(row.approved)} onChange={e => {
+                      const approved = e.target.checked;
+                      setAutoCloudImportJobId(completedRunKey);
+                      setCloudImportRows(rows => rows.map(item => item === row ? { ...item, approved } : item));
+                      setCloudStatus(approved ? "已复核，点击发布后提交放行项。" : "已撤销放行");
+                    }} />
+                  放行
+                </label>}
+            </div>
+          ))}
+        </div>
+      )}
+    </section>
+  );
+  const cloudFeedback = (
+    <>
+      {cloudImportRows.length > 0 && (
+        <span className="cloud-inline-note">
+          已提交 {submittedCount}/{cloudImportRows.length}，入库成功 {successCount}，待提交 {cloudImportRows.length - submittedCount - heldCount}
+          {heldCount > 0 && `，暂缓 ${heldCount}`}
+          {retryableCount > 0 && `，入库失败 ${retryableCount}`}
+        </span>
+      )}
+      {cloudStatus && <p className="publish-feedback" role="status">{cloudStatus}</p>}
+      {ledgerWarning && <p className="publish-feedback" role="alert">{ledgerWarning}</p>}
+      {queueAccountChanged && <p className="publish-feedback" role="alert">云管家账号已变更，请切回原账号。</p>}
+    </>
+  );
+  const authorizeUpload = !cloudSettings.hasUploadToken && (
+    <button className="secondary-inline" type="button" onClick={() => void captureCloudUploadToken()} disabled={cloudBusy || !api}>
+      获取上传授权
+    </button>
+  );
   const cloudPublishProfileControls = (
     <div className="publish-profile-controls">
       <label>
@@ -635,11 +794,21 @@ function TaskWorkspace({
       const outputDir = await api.selectDirectory();
       if (!outputDir) return;
       const result = await api.createManualProject(outputDir);
+      if (queue) await api.releaseUploadTask(taskId);
+      setQueue(undefined);
+      setLedgerAccount(undefined);
+      setLedgerWarning(undefined);
+      setCloudRowsJobId(undefined);
+      setCloudImportRows([]);
+      setCloudImportRequestIds([]);
+      setCloudImportRequestId("");
+      setCloudImportResults([]);
+      setCloudStatus(undefined);
       setRunCombinations(undefined);
       setConfig(result.config);
       setCombinations(result.combinations);
       setWarnings(result.warnings);
-      setJob(await api.getJob(taskId));
+      setJob(config || queue ? emptyJob : await api.getJob(taskId));
     } catch (err) {
       setError(toMessage(err));
     } finally {
@@ -654,7 +823,7 @@ function TaskWorkspace({
   async function applyConfig(nextConfig: MixProjectConfig) {
     if (hasActiveTask || startLock.current || cloudBusy) return;
     const revision = ++configRevision.current;
-    const normalizedConfig = normalizeBgmRange(nextConfig);
+    const normalizedConfig = normalizeBgmRange({ ...nextConfig, combinationAlgorithmVersion: requestedVersion });
     setConfig(normalizedConfig);
     if (!api) {
       setCombinations([]);
@@ -664,7 +833,9 @@ function TaskWorkspace({
     try {
       const next = await api.buildCombinations(normalizedConfig);
       if (configRevision.current === revision) setCombinations(next);
-    } catch (err) { setError(toMessage(err)); }
+    } catch (err) {
+      if (configRevision.current === revision) { setError(toMessage(err)); setCombinations([]); }
+    }
     finally { if (configRevision.current === revision) setBusy(false); }
   }
 
@@ -782,10 +953,15 @@ function TaskWorkspace({
     setRunCombinations(structuredClone(combinations));
     setError(undefined);
     try {
+      if (queue) await api.releaseUploadTask(taskId);
+      setQueue(undefined);
+      setLedgerAccount(undefined);
       setCloudImportRows([]);
       setCloudImportRequestId("");
       setCloudImportRequestIds([]);
       setCloudImportResults([]);
+      setLedgerWarning(undefined);
+      lastCloudWait.current = "";
       setCloudBatchProgress(undefined);
       setCloudRowsJobId(undefined);
       setCloudLedgerReadyJobId(undefined);
@@ -843,6 +1019,81 @@ function TaskWorkspace({
     setCloudPublishProfileName("");
   }
 
+  function currentProfile(): CloudPublishProfileInput {
+    return {
+      id: selectedCloudPublishProfileId || undefined, name: cloudPublishProfileName.trim(),
+      ...cloudImportMeta, syncEnabled: cloudSyncEnabled, rotation: cloudRotation,
+      publishMode: cloudPublishMode, nameMode: cloudNameMode, customName: cloudCustomName, namePrefix: cloudNamePrefix
+    };
+  }
+
+  function setQueueIdentity(task: CloudUploadTask) {
+    setQueue({ id: task.id, title: task.title, account: cloudSettings.accountKey, outputDir: task.outputDir });
+  }
+
+  async function checkpoint(rows = cloudImportRows): Promise<CloudUploadTask> {
+    if (!api || queueAccountChanged) throw new Error("请切回原云管家账号后继续");
+    const outputDir = queue?.outputDir ?? resolveCloudUploadLedgerDirectory(config?.outputDir, cloudImportRows);
+    if (!outputDir) throw new Error("找不到上传任务的本地目录");
+    const saved = await api.saveUploadTask(taskId, cloudSettings.accountKey, {
+      id: queue?.id, outputDir, title: queue?.title || config?.workflowTitle?.trim() || basename(outputDir),
+      rows, requestIds: cloudImportRequestIds, profile: currentProfile()
+    });
+    setQueueIdentity(saved);
+    setQueueError("");
+    setCloudImportRows(saved.rows);
+    return saved;
+  }
+
+  async function saveWaitingQueue() {
+    if (publishLock.current) return;
+    publishLock.current = true;
+    setCloudBusy(true);
+    try {
+      await checkpoint();
+      if (!config || job.status !== "completed" || config.exportTarget === "local") setCloudStatus("上传任务已保存。");
+      await refreshTasks();
+    } catch (err) {
+      setQueueError("保存任务失败：" + toMessage(err));
+    } finally {
+      publishLock.current = false;
+      setCloudBusy(false);
+    }
+  }
+
+  async function restoreQueue(id: string) {
+    if (!api || cloudBusy || hasActiveTask) return;
+    setCloudBusy(true);
+    setQueueError("");
+    try {
+      const saved = await api.restoreUploadTask(taskId, id);
+      setQueueIdentity(saved);
+      setCloudImportRows(saved.rows);
+      setCloudImportRequestIds(saved.requestIds);
+      setCloudImportRequestId(saved.requestIds.at(-1) ?? "");
+      onTaskTitleChange(taskId, saved.title);
+      applyProfile(saved.profile);
+      const { videoType, oneLevelTypeId, twoLevelTypeId } = saved.profile;
+      setCloudStatus("已恢复上传任务，尚未重新提交。");
+      await refreshTasks();
+      const types = await api.listCloudVideoTypes(videoType);
+      setCloudVideoTypes(types);
+      if (twoLevelTypeId) await loadCloudLabelsForSelection(videoType, oneLevelTypeId, twoLevelTypeId);
+    } catch (err) {
+      setQueueError(toMessage(err));
+    } finally {
+      setCloudBusy(false);
+    }
+  }
+
+  async function removeQueue(id: string) {
+    if (!api || !window.confirm("仅移除这条上传任务记录？本地成片和云端视频不会删除。")) return;
+    try {
+      await api.removeUploadTask(taskId, id);
+      await refreshTasks();
+    } catch (err) { setQueueError(toMessage(err)); }
+  }
+
   async function selectCloudPublishProfile(profileId: string) {
     setSelectedCloudPublishProfileId(profileId);
     if (!profileId) {
@@ -852,6 +1103,14 @@ function TaskWorkspace({
     if (!profile) {
       return;
     }
+    applyProfile(profile);
+    await loadCloudTaxonomy(profile.videoType);
+    if (profile.twoLevelTypeId && !(await refreshProfileLabels(profile))) return;
+    setCloudStatus(`已应用配置：${profile.name}`);
+  }
+
+  function applyProfile(profile: CloudPublishProfileInput) {
+    setSelectedCloudPublishProfileId(profile.id ?? "");
     setCloudPublishProfileName(profile.name);
     setCloudImportMeta({
       videoType: profile.videoType,
@@ -866,8 +1125,9 @@ function TaskWorkspace({
     setCloudNameMode(profile.nameMode);
     setCloudCustomName(profile.customName);
     setCloudNamePrefix(profile.namePrefix);
-    await loadCloudTaxonomy(profile.videoType);
-    if (profile.twoLevelTypeId) {
+  }
+
+  async function refreshProfileLabels(profile: CloudPublishProfileInput) {
       const labels = await loadCloudLabelsForSelection(profile.videoType, profile.oneLevelTypeId, profile.twoLevelTypeId);
       if (labels) {
         const { validLabelIds, invalidLabelIds } = reconcileCloudLabelIds(profile.labelIds, labels);
@@ -880,11 +1140,10 @@ function TaskWorkspace({
             videoRight: profile.videoRight
           });
           setCloudStatus(`配置“${profile.name}”含有当前分类不可用的标签：${invalidLabelIds.join("、")}，已移除。请重新选择标签后保存配置。`);
-          return;
+          return false;
         }
       }
-    }
-    setCloudStatus(`已应用配置：${profile.name}`);
+    return Boolean(labels);
   }
 
   async function saveCloudPublishProfile() {
@@ -896,21 +1155,7 @@ function TaskWorkspace({
     }
     setCloudBusy(true);
     try {
-      const saved = await api.saveCloudPublishProfile({
-        id: selectedCloudPublishProfileId || undefined,
-        name,
-        videoType: cloudImportMeta.videoType,
-        oneLevelTypeId: cloudImportMeta.oneLevelTypeId,
-        twoLevelTypeId: cloudImportMeta.twoLevelTypeId,
-        labelIds: cloudImportMeta.labelIds,
-        videoRight: cloudImportMeta.videoRight,
-        syncEnabled: cloudSyncEnabled,
-        rotation: cloudRotation,
-        publishMode: cloudPublishMode,
-        nameMode: cloudNameMode,
-        customName: cloudCustomName,
-        namePrefix: cloudNamePrefix
-      });
+      const saved = await api.saveCloudPublishProfile(currentProfile());
       setCloudPublishProfiles(await api.getCloudPublishProfiles());
       setSelectedCloudPublishProfileId(saved.id);
       setCloudPublishProfileName(saved.name);
@@ -1017,9 +1262,10 @@ function TaskWorkspace({
     setCloudBusy(true);
     setCloudStatus(undefined);
     try {
-      setCloudSettings(await persistCloudSettings());
+      const saved = await persistCloudSettings();
+      setCloudSettings(saved);
       await api.testCloudConnection();
-      setCloudStatus("连接成功；请输入手机号验证云管家身份");
+      setCloudStatus(saved.hasUploadToken ? "云管家接口和上传授权验证通过。" : "云管家接口连接成功，本地直传尚未授权。");
     } catch (err) {
       setCloudStatus(toMessage(err));
     } finally {
@@ -1035,7 +1281,7 @@ function TaskWorkspace({
       setCloudSettings(await persistCloudSettings());
       const next = await api.captureCloudUploadToken();
       setCloudSettings(next);
-      setCloudStatus("已自动获取并保存上传授权，可以直接发布本地成片。");
+      setCloudStatus("上传授权验证通过。未完成的批次可点击“发布”继续。");
     } catch (err) {
       setCloudStatus(toMessage(err));
     } finally {
@@ -1155,16 +1401,17 @@ function TaskWorkspace({
     }));
   }
 
-  function beginCloudSubmission() {
-    setCloudImportRequestId("");
-    setCloudImportRequestIds([]);
-    setCloudImportResults([]);
-    setCloudBatchProgress(undefined);
-  }
-
   function rememberCloudImportRequest(requestId: string) {
     setCloudImportRequestId(requestId);
     setCloudImportRequestIds((current) => (current.includes(requestId) ? current : [...current, requestId]));
+  }
+
+  function editCloudLabels(labelIds: string) {
+    setCloudImportMeta({ ...cloudImportMeta, labelIds });
+    if (job.status === "completed" && config?.exportTarget !== "local") {
+      setAutoCloudImportJobId(completedRunKey);
+      setCloudStatus("标签已更改，选好全部标签后点击“发布”。");
+    }
   }
 
   async function searchCloudVideos(nextQuery: CloudVideoListQuery = cloudQuery) {
@@ -1249,7 +1496,7 @@ function TaskWorkspace({
     setCloudStatus(undefined);
     try {
       const files = await api.selectFiles("video");
-      appendCloudUploadFiles(files);
+      await appendCloudUploadFiles(files);
     } catch (err) {
       setCloudStatus(toMessage(err));
     } finally {
@@ -1263,7 +1510,7 @@ function TaskWorkspace({
     setCloudStatus(undefined);
     try {
       const files = await api.selectVideoFolderFiles();
-      appendCloudUploadFiles(files);
+      await appendCloudUploadFiles(files);
     } catch (err) {
       setCloudStatus(toMessage(err));
     } finally {
@@ -1271,53 +1518,63 @@ function TaskWorkspace({
     }
   }
 
-  function appendCloudUploadFiles(files: string[]) {
+  async function appendCloudUploadFiles(files: string[]) {
+    if (queueAccountChanged) throw new Error("请切回原云管家账号");
     if (files.length === 0) {
       setCloudStatus("没有选择视频");
       return;
     }
-    setCloudImportRows((rows) => mergeCloudImportRows(rows, buildCloudImportRowsFromPaths(files, cloudPublicUrlPrefix)));
-    setCloudStatus(`已加入 ${files.length} 个待上传视频`);
+    const selected = new Set(cloudImportRows.map((row) => row.localPath));
+    let added = buildCloudImportRowsFromPaths([...new Set(files)].filter((file) => !selected.has(file)), cloudPublicUrlPrefix);
+    if (!added.length) {
+      setCloudStatus("所选视频已在列表中。");
+      return;
+    }
+    // Reopening an export folder is an explicit choice: the same file may be for a new campaign.
+    if (api && !config && !cloudPublicUrlPrefix.trim()) {
+      const groups = new Map<string, string[]>();
+      for (const row of added) {
+        const dir = dirname(row.localPath);
+        const paths = groups.get(dir) ?? [];
+        paths.push(row.localPath);
+        groups.set(dir, paths);
+      }
+      const entries: CloudUploadLedgerEntry[] = [];
+      for (const [dir, paths] of groups) {
+        const direct = await api.getCloudUploadLedger(dir, paths);
+        entries.push(...direct);
+        if (basename(dir) === "videos") {
+          const known = new Set(direct.map((entry) => entry.localPath));
+          const missing = paths.filter((item) => !known.has(item));
+          if (missing.length) entries.push(...await api.getCloudUploadLedger(dirname(dir), missing));
+        }
+      }
+      const prompt = entries.some(entry => entry.legacy) ? "含旧版记录，请先确认属于当前账号。" : "检测到这些视频有上传记录。";
+      if (entries.some((entry) => entry.url || entry.submitted) &&
+          window.confirm(prompt + "继续原批次并跳过已提交项？取消将作为新批次加入。")) {
+        setLedgerAccount(cloudSettings.accountKey);
+        added = applyCloudUploadLedger(added, entries);
+        for (const entry of entries) {
+          if (entry.requestId) rememberCloudImportRequest(entry.requestId);
+        }
+      }
+    }
+    setCloudImportRows((rows) => mergeCloudImportRows(rows, added));
+    setCloudStatus(`已加入 ${added.length} 条视频，其中 ${added.filter((row) => row.submitted).length} 条已提交。`);
   }
 
-  async function uploadCloudLocalVideos(rows: CloudImportRow[], automatic: boolean): Promise<boolean> {
+  async function uploadCloudLocalVideos(rows: CloudImportRow[], automatic: boolean, run: CloudPublishRun): Promise<boolean> {
     if (!api) return false;
-    const outputDir = resolveCloudUploadLedgerDirectory(config?.outputDir, rows);
+    const outputDir = run.outputDir;
     if (!outputDir) {
       setCloudStatus("找不到本地成片目录，无法保存上传续传清单");
       return false;
     }
     const twoLevelTypeId = Number(cloudImportMeta.twoLevelTypeId);
-    if (!Number.isFinite(twoLevelTypeId) || twoLevelTypeId <= 0) {
-      setCloudStatus("请先选择云管家二级分类");
-      return false;
-    }
-    if (!cloudImportMeta.labelIds.trim()) {
-      setCloudStatus("请先选择云管家标签，当前接口要求标签必填");
-      return false;
-    }
-    if (!(await refreshCloudLabelsBeforePublish())) {
-      return false;
-    }
-    if (!cloudUserReady) {
-      setCloudStatus("请先验证手机号匹配云管家身份");
-      return false;
-    }
-    if (rows.length === 0) {
-      setCloudStatus("没有待上传的本地成片");
-      return false;
-    }
-    if (!cloudSyncEnabled) {
-      setCloudStatus("请先打开“是否同步到云端”");
-      return false;
-    }
-    if (!cloudSettings.hasUploadToken) {
-      setCloudStatus("发布需要云管家上传授权；当前未获取授权，不能把本地 mp4 直传云管家。可以先自动获取上传授权，或填写每条公网 URL 后用“公网 URL 导入”。");
-      return false;
-    }
-    const videos: CloudLocalUploadVideo[] = rows.map((row, index) => ({
+    const videos: CloudLocalUploadVideo[] = rows.map((row) => ({
       localPath: row.localPath,
-      videoName: resolveCloudVideoName(row, index),
+      videoName: resolveCloudVideoName(row, rowPositions.get(row.localPath) ?? 0),
+      thirdId: row.thirdId || undefined,
       videoType: cloudImportMeta.videoType,
       twoLevelTypeId,
       labelIds: cloudImportMeta.labelIds,
@@ -1331,7 +1588,6 @@ function TaskWorkspace({
     let labelIds = cloudImportMeta.labelIds;
     let completedBatches = 0;
     let completedVideos = 0;
-    setCloudBusy(true);
     try {
       for (const [batchIndex, sourceBatch] of batches.entries()) {
         const batchProgress = createCloudBatchProgress(batchIndex, batches.length, videos.length, completedVideos, sourceBatch.length);
@@ -1342,13 +1598,15 @@ function TaskWorkspace({
         const result = await api.uploadCloudLocalVideos(
           taskId,
           outputDir,
-          sourceBatch.map((video) => ({ ...video, labelIds }))
+          sourceBatch.map((video) => ({ ...video, labelIds })),
+          run
         );
         completedBatches = batchIndex + 1;
         completedVideos += sourceBatch.length;
         uploaded.push(...result.uploaded);
         skipped.push(...(result.skipped ?? []));
-        if (result.importJob) {
+        if (result.ledgerWarning) setLedgerWarning(result.ledgerWarning);
+        if (result.importJob?.requestId) {
           importJobs.push(result.importJob);
           rememberCloudImportRequest(result.importJob.requestId);
         }
@@ -1361,8 +1619,11 @@ function TaskWorkspace({
               return {
                 ...row,
                 url: uploadedItem.url,
-                submitted: !rejectedUploads.has(uploadedItem.localPath),
-                uploadError: rejectedUploads.get(uploadedItem.localPath)
+                requestId: result.importJob?.requestId,
+                publishedName: uploadedItem.videoName,
+                submitted: Boolean(result.importJob?.requestId && !rejectedUploads.has(uploadedItem.localPath)),
+                submissionUnconfirmed: result.submissionUnconfirmed,
+                uploadError: rejectedUploads.get(uploadedItem.localPath) ?? result.submissionError
               };
             }
             const uploadError = skippedUploads.get(row.localPath);
@@ -1370,9 +1631,12 @@ function TaskWorkspace({
           })
         );
 
-        if (!result.importJob) {
+        if (!result.importJob?.requestId) {
+          const advice = result.submissionUnconfirmed
+            ? "未收到受理编号，请先在云管家核对是否已入库，避免重复提交。"
+            : "已上传文件的地址已保留，继续发布时只补传未完成项。";
           setCloudStatus(
-            `第 ${batchIndex + 1}/${batches.length} 批没有完成导入：${result.submissionError ?? "请检查上传结果"}。已成功直传的文件会保留 URL，重新点击发布只会补传未完成项。`
+            `第 ${batchIndex + 1}/${batches.length} 批未完成：${result.submissionError ?? "未收到受理编号"} ${advice}`
           );
           return false;
         }
@@ -1396,7 +1660,6 @@ function TaskWorkspace({
       setCloudStatus(`第 ${failedBatch}/${batches.length} 批上传失败；前面已完成 ${completedBatches} 批。${toMessage(err)}。已上传的视频会保留，重新发布时不会重复上传。`);
       return false;
     } finally {
-      setCloudBusy(false);
       setCloudUploadPauseState("idle");
       setCloudBatchProgress(undefined);
     }
@@ -1422,41 +1685,84 @@ function TaskWorkspace({
   }
 
   async function importCloudVideos() {
-    const pendingRows = cloudImportRows.filter((row) => !row.submitted);
-    if (pendingRows.length === 0) {
-      setCloudStatus("所有视频都已提交云管家；可点击“查询结果”查看处理状态。");
-      return;
-    }
-    beginCloudSubmission();
-    await submitCloudImport(pendingRows, false);
+    await publishVideos(false, false, true);
   }
 
-  async function publishVideos(keepConfigForNext = false, automatic = false) {
-    if (hasActiveTask || startingJob || cloudBusy || cloudLedgerLoading) return;
+  async function publishVideos(keepConfigForNext = false, automatic = false, urlsOnly = false, failedOnly = false) {
+    if (hasActiveTask || startingJob || cloudBusy || cloudLedgerLoading || publishLock.current) return;
+    if (queueAccountChanged) return;
     const target = config?.exportTarget ?? "cloud";
-    if (target === "local") {
+    if (target === "local" && !urlsOnly) {
       await openLocalExports();
       return;
     }
-    const publicUrlRows = cloudImportRows.filter((row) => row.url.trim() && !row.submitted);
-    const localUploadRows = cloudImportRows.filter((row) => !row.url.trim() && !row.submitted);
-    if (localUploadRows.length > 0 && !cloudSettings.hasUploadToken) {
-      setCloudStatus("发布失败：缺少云管家上传授权，无法直传本地 mp4。请在云管家登录里点击自动获取上传授权，或给每条视频填公网 URL 后导入。");
+    if (!cloudSyncEnabled) {
+      setCloudStatus("云端同步已关闭，请先打开“是否同步到云端”。");
       return;
     }
-    beginCloudSubmission();
-    if (publicUrlRows.length > 0 && !(await submitCloudImport(publicUrlRows, automatic))) {
+    if (!cloudImportRows.length) {
+      setCloudStatus("请先选择待发布视频。");
       return;
     }
-    if (localUploadRows.length > 0 && !(await uploadCloudLocalVideos(localUploadRows, automatic))) {
+    if (!cloudUserReady) {
+      setCloudStatus("请先验证手机号匹配云管家身份。");
       return;
     }
-    if (publicUrlRows.length === 0 && localUploadRows.length === 0) {
-      setCloudStatus("所有视频都已提交云管家；可点击“查询结果”查看处理状态。");
+    const typeId = Number(cloudImportMeta.twoLevelTypeId);
+    if (!Number.isFinite(typeId) || typeId <= 0 || !cloudImportMeta.labelIds.trim()) {
+      setCloudStatus("请先选择云管家二级分类和标签。");
       return;
     }
-    if (keepConfigForNext) {
-      setCloudStatus((current) => `${current ?? "发布已提交"}；可继续选择下一批视频。`);
+    const retryPaths = new Set(cloudImportRows.filter(row => row.finalStatus === "failed").map(row => row.localPath));
+    if (failedOnly && (!retryPaths.size || !window.confirm(`仅补交云管家已明确拒绝的 ${retryPaths.size} 条视频？`))) return;
+    publishLock.current = true;
+    setCloudBusy(true);
+    if (job.status === "completed") setAutoCloudImportJobId(completedRunKey);
+    try {
+      setCloudStatus("正在保存上传任务…");
+      const saved = await checkpoint(failedOnly ? cloudImportRows.map(row => retryPaths.has(row.localPath)
+        ? { ...row, submitted: false, finalStatus: undefined, uploadError: undefined } : row) : cloudImportRows);
+      const pending = saved.rows.filter(row => !row.submitted && !heldForReview(row) && (!failedOnly || retryPaths.has(row.localPath)));
+      const publicUrlRows = pending.filter(row => row.url.trim());
+      const localUploadRows = pending.filter(row => !row.url.trim());
+      if (urlsOnly && localUploadRows.length) {
+        setCloudStatus("部分视频缺少公网 URL，请补全地址或使用发布。");
+        return;
+      }
+      if (localUploadRows.length && !cloudSettings.hasUploadToken) {
+        setCloudStatus("上传任务已保存，请先获取上传授权。");
+        return;
+      }
+      if (!pending.length) {
+        setCloudStatus(saved.rows.some(heldForReview) ? "其余成片等待质检复核或恢复原文件。" : "所有视频都已提交云管家；可点击“查询结果”查看处理状态。");
+        return;
+      }
+      const uncertain = pending.filter(row => row.submissionUnconfirmed).length;
+      if (uncertain && (automatic || !window.confirm(`${uncertain} 条导入未收到回执，可能已经入库。请先核对云管家，确认未入库后再提交。继续吗？`))) {
+        setCloudStatus("存在未确认的回执，请先核对云管家。");
+        return;
+      }
+      const held = saved.rows.filter(row => !row.submitted && heldForReview(row)).length;
+      const run: CloudPublishRun = {
+        id: `${taskId}:${Date.now()}`, total: pending.length + held, held, queueId: saved.id, outputDir: saved.outputDir,
+        accountKey: cloudSettings.accountKey, confirmedRetry: uncertain > 0
+      };
+      setCloudStatus("正在核对云管家分类和标签…");
+      if (!(await refreshCloudLabelsBeforePublish())) {
+        void api?.reportCloudWait(taskId, "云管家标签校验未通过，请核对网络、分类和标签后重新发布").catch(() => undefined);
+        return;
+      }
+      if (publicUrlRows.length > 0 && !(await submitCloudImport(publicUrlRows, automatic, run))) return;
+      if (localUploadRows.length > 0 && !(await uploadCloudLocalVideos(localUploadRows, automatic, run))) return;
+      if (keepConfigForNext) {
+        setCloudStatus((current) => `${current ?? "发布已提交"}；可继续选择下一批视频。`);
+      }
+    } catch (err) {
+      setCloudStatus("发布已暂停：" + toMessage(err));
+    } finally {
+      void refreshTasks();
+      publishLock.current = false;
+      setCloudBusy(false);
     }
   }
 
@@ -1486,41 +1792,17 @@ function TaskWorkspace({
     setVideoPreviewError(undefined);
   }
 
-  async function submitCloudImport(rows: CloudImportRow[], automatic: boolean): Promise<boolean> {
+  async function submitCloudImport(rows: CloudImportRow[], automatic: boolean, run: CloudPublishRun): Promise<boolean> {
     if (!api) return false;
-    const outputDir = resolveCloudUploadLedgerDirectory(config?.outputDir, rows);
+    const outputDir = run.outputDir;
     if (!outputDir) {
       setCloudStatus("找不到本地成片目录，无法保存上传续传清单");
       return false;
     }
     const twoLevelTypeId = Number(cloudImportMeta.twoLevelTypeId);
-    if (!Number.isFinite(twoLevelTypeId) || twoLevelTypeId <= 0) {
-      setCloudStatus("请先选择云管家二级分类");
-      return false;
-    }
-    if (!cloudImportMeta.labelIds.trim()) {
-      setCloudStatus("请先选择云管家标签，当前接口要求标签必填");
-      return false;
-    }
-    if (!(await refreshCloudLabelsBeforePublish())) {
-      return false;
-    }
-    if (!cloudUserReady) {
-      setCloudStatus("请先验证手机号匹配云管家身份");
-      return false;
-    }
-    if (rows.length === 0) {
-      setCloudStatus("没有待导入的视频");
-      return false;
-    }
-    const missingUrl = rows.findIndex((row) => !row.url.trim());
-    if (missingUrl >= 0) {
-      setCloudStatus(`第 ${missingUrl + 1} 个视频缺少公网 URL，无法${automatic ? "自动" : ""}导入云管家`);
-      return false;
-    }
-    const videos: CloudImportVideo[] = rows.map((row, index) => ({
+    const videos: CloudImportVideo[] = rows.map((row) => ({
       localPath: row.localPath,
-      videoName: resolveCloudVideoName(row, index),
+      videoName: resolveCloudVideoName(row, rowPositions.get(row.localPath) ?? 0),
       videoType: cloudImportMeta.videoType,
       twoLevelTypeId,
       labelIds: cloudImportMeta.labelIds,
@@ -1533,7 +1815,6 @@ function TaskWorkspace({
     let labelIds = cloudImportMeta.labelIds;
     let completedBatches = 0;
     let completedVideos = 0;
-    setCloudBusy(true);
     try {
       for (const [batchIndex, sourceBatch] of batches.entries()) {
         const batchProgress = createCloudBatchProgress(batchIndex, batches.length, videos.length, completedVideos, sourceBatch.length);
@@ -1543,8 +1824,11 @@ function TaskWorkspace({
         const result = await api.importCloudVideos(
           taskId,
           outputDir,
-          sourceBatch.map((video) => ({ ...video, labelIds }))
+          sourceBatch.map((video) => ({ ...video, labelIds })),
+          run
         );
+        if (result.ledgerWarning) setLedgerWarning(result.ledgerWarning);
+        if (!result.requestId) throw new Error("未收到受理编号，请先核对云管家入库情况");
         completedBatches = batchIndex + 1;
         completedVideos += sourceBatch.length;
         importJobs.push(result);
@@ -1555,6 +1839,9 @@ function TaskWorkspace({
           return {
             ...row,
             submitted: !rejectedRows.has(row.localPath),
+            requestId: result.requestId,
+            publishedName: sourceBatch.find(video => video.localPath === row.localPath)?.videoName,
+            submissionUnconfirmed: false,
             uploadError: rejectedRows.get(row.localPath)
           };
         }));
@@ -1575,10 +1862,12 @@ function TaskWorkspace({
       return true;
     } catch (err) {
       const failedBatch = Math.min(completedBatches + 1, batches.length);
-      setCloudStatus(`第 ${failedBatch}/${batches.length} 批提交失败；前面已完成 ${completedBatches} 批。${toMessage(err)}。`);
+      const uncertain = new Set(batches[failedBatch - 1].map((video) => video.localPath));
+      setCloudImportRows((current) => current.map((row) =>
+        uncertain.has(row.localPath) ? { ...row, submissionUnconfirmed: true } : row));
+      setCloudStatus(`第 ${failedBatch}/${batches.length} 批未确认受理，前面已提交 ${completedBatches} 批。${toMessage(err)}。重试前请核对云管家入库情况。`);
       return false;
     } finally {
-      setCloudBusy(false);
       setCloudBatchProgress(undefined);
     }
   }
@@ -1594,10 +1883,28 @@ function TaskWorkspace({
     setCloudBusy(true);
     setCloudStatus(undefined);
     try {
-      const results = await Promise.all(requestIds.map((requestId) => api.queryCloudImportResult(requestId, 1, 50)));
-      const importedVideos = results.flatMap((result) => result.list);
-      setCloudImportResults(importedVideos);
-      setCloudStatus(`已查询 ${requestIds.length} 批，共 ${importedVideos.length} 条导入结果`);
+      if (queueAccountChanged) throw new Error("请切回原云管家账号");
+      const results = await Promise.allSettled(requestIds.map((requestId) => api.queryCloudImportResult(requestId, 1, 50, queue?.id)));
+      const importedVideos = results.flatMap((result) => result.status === "fulfilled" ? result.value.list : []);
+      const failed = results.filter((result) => result.status === "rejected").length;
+      if (importedVideos.length) setCloudImportResults(importedVideos);
+      let succeeded = importedVideos.filter((video) => video.status === 10).length;
+      let rejected = importedVideos.filter((video) => video.status === 20).length;
+      let unresolved = importedVideos.length - succeeded - rejected;
+      if (queue) {
+        const saved = await api.restoreUploadTask(taskId, queue.id);
+        // Historical attempts may contain the same video more than once.
+        succeeded = saved.rows.filter(row => row.finalStatus === "success").length;
+        rejected = saved.rows.filter(row => row.finalStatus === "failed").length;
+        unresolved = saved.rows.filter(row => row.submitted && !row.finalStatus).length;
+        const updated = new Map(saved.rows.map(row => [row.localPath, row]));
+        setCloudImportRows(rows => rows.map(row => {
+          const entry = updated.get(row.localPath);
+          return entry?.submitted ? entry : row;
+        }));
+        void refreshTasks();
+      }
+      setCloudStatus(`已查询 ${requestIds.length - failed}/${requestIds.length} 批，入库成功 ${succeeded} 条，失败 ${rejected} 条，待确认 ${unresolved} 条${failed ? `，${failed} 批查询失败，请稍后重查` : ""}。`);
     } catch (err) {
       setCloudStatus(toMessage(err));
     } finally {
@@ -1606,17 +1913,20 @@ function TaskWorkspace({
   }
 
   function patchCloudImportRow(index: number, patch: Partial<CloudImportRow>) {
+    if (cloudBusy || cloudImportRows[index]?.submitted || cloudImportRows[index]?.submissionUnconfirmed) return;
     setCloudImportRows((rows) => rows.map((row, rowIndex) => (
       rowIndex === index ? { ...row, ...patch, submitted: false, uploadError: undefined } : row
     )));
   }
 
   function fillCloudUrlsFromPrefix() {
+    if (queueAccountChanged) return;
     setCloudImportRows((rows) => buildCloudImportRowsFromRows(rows, cloudPublicUrlPrefix));
     setCloudStatus(cloudPublicUrlPrefix.trim() ? "已按前缀生成备用公网导入 URL" : "请先填写备用 URL 前缀");
   }
 
   function applyCloudUrlBatch() {
+    if (queueAccountChanged) return;
     const urls = cloudUrlBatch
       .split(/[\n,，]+/)
       .map((item) => item.trim())
@@ -1625,13 +1935,15 @@ function TaskWorkspace({
       setCloudStatus("请先粘贴公网 URL");
       return;
     }
+    const editable = (row: CloudImportRow, index: number) => Boolean(urls[index] && !row.submitted && !row.submissionUnconfirmed);
     setCloudImportRows((rows) => rows.map((row, index) => (
-      urls[index] ? { ...row, url: urls[index], submitted: false, uploadError: undefined } : row
+      editable(row, index) ? { ...row, url: urls[index], uploadError: undefined } : row
     )));
-    setCloudStatus(`已填入 ${Math.min(urls.length, cloudImportRows.length)} 个公网 URL`);
+    setCloudStatus(`已填入 ${cloudImportRows.filter(editable).length} 个公网 URL`);
   }
 
   function resolveCloudVideoName(row: CloudImportRow, index: number): string {
+    if ((row.submitted || row.submissionUnconfirmed) && row.publishedName) return row.publishedName;
     if (cloudNameMode === "custom") {
       const base = cloudCustomName.trim() || "成片";
       return `${base}_${String(index + 1).padStart(3, "0")}`;
@@ -1796,10 +2108,25 @@ function TaskWorkspace({
                 value={config.maxCombinations}
                 onChange={(event) =>
                   updateConfig({
-                    maxCombinations: Math.max(1, Math.floor(Number(event.target.value) || 1))
+                    maxCombinations: Math.min(100000, Math.max(1, Math.floor(Number(event.target.value) || 1)))
                   })
                 }
               />
+            </label>
+
+            <label className="field">
+              <span>组合策略</span>
+              <select disabled={legacyServer} value={legacyServer ? "legacy" : config.combinationMode ?? "balanced"}
+                onChange={e => updateConfig({ combinationMode: e.target.value as MixProjectConfig["combinationMode"] })}>
+                {legacyServer && <option value="legacy">服务器兼容轮换</option>}
+                <option value="balanced">均衡铺量</option>
+                <option value="opening">测开头（固定后段）</option>
+              </select>
+            </label>
+            <label className="field">
+              <span>成片质检</span>
+              <input type="checkbox" checked={config.qualityCheck ?? false}
+                onChange={e => updateConfig({ qualityCheck: e.target.checked })} />
             </label>
 
             <label className="field">
@@ -1934,6 +2261,43 @@ function TaskWorkspace({
           </div>
         </section>
 
+        <section className="panel queue-panel">
+          <div className="queue-heading">
+            <h2><UploadCloud size={17} />上传任务</h2>
+            <button className="icon-command" title="刷新上传任务" type="button" onClick={() => void refreshTasks()} disabled={!cloudUserReady}>
+              <RotateCcw size={15} />
+            </button>
+          </div>
+          {queueError && <p className="review-count" role="alert">{queueError}</p>}
+          {!cloudUserReady && !config && <div className="queue-login">
+            <input value={cloudPhone} placeholder="云管家手机号" onChange={e => setCloudPhone(e.target.value)} />
+            <button type="button" className="secondary-inline" onClick={verifyCloudPhone} disabled={cloudBusy || !api}>验证</button>
+          </div>}
+          {cloudUserReady && !uploadTasks.length && <span className="hint-text">暂无上传任务</span>}
+          <div className="queue-list">
+            {uploadTasks.map(task => (
+              <div key={task.id} className={task.id === queue?.id ? "queue-item selected" : "queue-item"}>
+                <button type="button" className="queue-open" title={task.inUse ? "其他标签正在使用" : task.id === queue?.id ? "查看上传进度" : "恢复上传任务"}
+                  disabled={task.inUse}
+                  onClick={() => {
+                    if (task.id === queue?.id) workspace.current?.querySelector(".cloud-publish-footer")?.scrollIntoView({ block: "center" });
+                    else onCreateTaskTab(task.id);
+                  }}>
+                  <strong>{task.title}</strong>
+                  <span>{formatDateTime(task.updatedAt)}</span>
+                  <span>提交 {task.submitted}/{task.total} · 入库 {task.succeeded}</span>
+                  {Boolean(task.held || task.uncertain || task.failed) &&
+                    <span className="review-count">暂缓 {task.held} · 待核对 {task.uncertain} · 失败 {task.failed}</span>}
+                </button>
+                <button className="icon-command" type="button" title="移除任务记录"
+                  disabled={task.inUse || task.id === queue?.id} onClick={() => void removeQueue(task.id)}>
+                  <Trash2 size={14} />
+                </button>
+              </div>
+            ))}
+          </div>
+        </section>
+
         <section className="panel">
           <h2>更新</h2>
           <div className="update-box">
@@ -1977,7 +2341,7 @@ function TaskWorkspace({
         </section>
       </aside>
 
-      <section className="workspace">
+      <section className="workspace" ref={workspace}>
         {!api && (
           <div className="notice">
             <AlertTriangle size={18} />
@@ -2001,15 +2365,16 @@ function TaskWorkspace({
 
         <section className="overview-band">
           <div>
-            <h2>手动段落混剪</h2>
-            <p>{config ? config.outputDir : "先选择输出目录，然后创建段落并添加素材"}</p>
+            <h2>{!config && queue ? queue.title : "手动段落混剪"}</h2>
+            <p>{config?.outputDir ?? queue?.outputDir ?? "先选择输出目录，然后创建段落并添加素材"}</p>
           </div>
           <div className="count-pill">
             <Video size={18} />
-            <span>{combinations.length} 个组合</span>
+            <span>{config ? `${combinations.length} 个组合` : `${cloudImportRows.length} 条视频`}</span>
           </div>
         </section>
 
+        {qualityPanel}
         {config ? (
           <div className="content-grid">
             <fieldset disabled={hasActiveTask || startingJob || cloudBusy} className="panel full">
@@ -2099,15 +2464,15 @@ function TaskWorkspace({
               <div className="cloud-login-summary">
                 <div>
                   <CheckCircle2 size={18} />
-                  <strong>云管家服务已就绪</strong>
-                  <span>验证手机号后即可使用云素材和发布功能。</span>
+                  <strong>{cloudUserReady ? "已匹配云管家账号" : "云管家账号待验证"}</strong>
+                  <span>{selectedCloudAccount}</span>
                 </div>
                 <div>
                   <Cloud size={18} />
-                  <strong>{cloudSettings.hasUploadToken ? "发布功能已可用" : "发布功能待授权"}</strong>
+                  <strong>{cloudSettings.hasUploadToken ? "已保存上传授权" : "发布功能待授权"}</strong>
                   <span>
                     {cloudSettings.hasUploadToken
-                      ? "可直接把本地成片发布到云管家。"
+                      ? "直传前会验证授权有效性。"
                       : "需要发布本地成片时，点击授权并完成网页登录。"}
                   </span>
                 </div>
@@ -2232,7 +2597,15 @@ function TaskWorkspace({
             </section>
 
             <section className="panel full">
-              <h2>组合预览</h2>
+              <div className="queue-heading">
+                <h2>组合预览</h2>
+                {!legacyServer && <button type="button" className="secondary-inline" title="重新分配候选顺序"
+                  disabled={!combinations.length || hasActiveTask || busy || cloudBusy || startingJob}
+                  onClick={() => updateConfig({ combinationSeed: (config.combinationSeed ?? 0) + 1 })}>
+                  <Shuffle size={15} />换一组
+                </button>}
+              </div>
+              <CombinationCoverage config={config} combinations={combinations} />
               <CombinationTable
                 combinations={combinations}
                 onPreview={(combination) => openVideoPreview(combination.id, combination.targetVideoPath, basename(combination.targetVideoPath))}
@@ -2267,7 +2640,7 @@ function TaskWorkspace({
                     <div className="cloud-publish-title">
                       <UploadCloud size={18} />
                       <h2>视频上传</h2>
-                      <span>支持选择混剪成片、单个视频或整个文件夹，最多 50 个视频。</span>
+                      <span>每批最多 50 条，超出后自动分批。</span>
                     </div>
                     <div className="cloud-drop-zone">
                       <div className="cloud-drop-head">
@@ -2433,7 +2806,7 @@ function TaskWorkspace({
                         <CloudLabelPicker
                           labels={flattenedLabels}
                           value={cloudImportMeta.labelIds}
-                          onChange={(labelIds) => setCloudImportMeta({ ...cloudImportMeta, labelIds })}
+                          onChange={editCloudLabels}
                         />
                       </div>
                       <div className="form-line">
@@ -2546,7 +2919,7 @@ function TaskWorkspace({
                         </button>
                         <span className="cloud-inline-note">
                           {cloudSettings.hasUploadToken
-                            ? "已获取上传授权，可直传本地视频。"
+                            ? "上传授权已保存，直传前验证。"
                             : "未获取上传授权，不能直传本地 mp4；可用公网 URL 导入备用。"}
                         </span>
                       </div>
@@ -2555,6 +2928,7 @@ function TaskWorkspace({
 
                   <CloudImportTable
                     rows={cloudImportRows}
+                    busy={cloudBusy || queueAccountChanged}
                     onPatch={patchCloudImportRow}
                     onPreview={(row) => openVideoPreview(row.videoName, row.localPath, "待发布本地视频")}
                     resolveName={resolveCloudVideoName}
@@ -2578,11 +2952,11 @@ function TaskWorkspace({
                       className="secondary-inline"
                       type="button"
                       onClick={() => void publishVideos(true)}
-                      disabled={cloudBusy || !api}
+                      disabled={cloudBusy || !api || queueAccountChanged || cloudLedgerLoading}
                     >
                       发布后，相同配置继续上传
                     </button>
-                    <button className="secondary-inline" type="button" onClick={importCloudVideos} disabled={cloudBusy || !api}>
+                    <button className="secondary-inline" type="button" onClick={importCloudVideos} disabled={cloudBusy || !api || queueAccountChanged || cloudLedgerLoading}>
                       公网 URL 导入
                     </button>
                     <input
@@ -2612,11 +2986,13 @@ function TaskWorkspace({
                       className="publish-button"
                       type="button"
                       onClick={() => void publishVideos(false)}
-                      disabled={cloudBusy || !api}
+                      disabled={cloudBusy || !api || queueAccountChanged || cloudLedgerLoading}
                     >
                       发布
                     </button>
-                    {cloudStatus && <p className="publish-feedback">{cloudStatus}</p>}
+                    {authorizeUpload}
+                    {cloudActions}
+                    {cloudFeedback}
                   </div>
                   {cloudImportResults.length > 0 && <CloudImportResultTable results={cloudImportResults} />}
                 </div>
@@ -2625,11 +3001,11 @@ function TaskWorkspace({
           </div>
         ) : (
           <>
-            <div className="empty-state">
+            {!queue && <div className="empty-state">
               <CheckCircle2 size={40} />
               <h2>先选择输出目录</h2>
               <p>之后你可以自己添加段落，并给每个段落放入候选视频素材；也可以直接使用下方云管家上传页发布视频。</p>
-            </div>
+            </div>}
             <section className="panel full cloud-publish-shell">
               <aside className="cloud-publish-nav">
                 <span>页面导航</span>
@@ -2772,7 +3148,7 @@ function TaskWorkspace({
                       <CloudLabelPicker
                         labels={flattenedLabels}
                         value={cloudImportMeta.labelIds}
-                        onChange={(labelIds) => setCloudImportMeta({ ...cloudImportMeta, labelIds })}
+                        onChange={editCloudLabels}
                       />
                     </div>
                     <div className="form-line">
@@ -2818,13 +3194,14 @@ function TaskWorkspace({
                         获取分类
                       </button>
                       <span className="cloud-inline-note">
-                        {cloudSettings.hasUploadToken ? "已获取上传授权，可直传本地视频。" : "未获取上传授权，不能直传本地 mp4。"}
+                        {cloudSettings.hasUploadToken ? "上传授权已保存，直传前验证。" : "未获取上传授权，不能直传本地 mp4。"}
                       </span>
                     </div>
                   </div>
                 </section>
                 <CloudImportTable
                   rows={cloudImportRows}
+                  busy={cloudBusy || queueAccountChanged}
                   onPatch={patchCloudImportRow}
                   onPreview={(row) => openVideoPreview(row.videoName, row.localPath, "待发布本地视频")}
                   resolveName={resolveCloudVideoName}
@@ -2842,11 +3219,16 @@ function TaskWorkspace({
                       {cloudUploadPauseState === "running" ? "暂停上传" : "继续上传"}
                     </button>
                   )}
-                  <button className="publish-button" type="button" onClick={() => void publishVideos(false)} disabled={cloudBusy || !api}>
-                    发布
+                  <button className="publish-button" type="button" onClick={() => void publishVideos(false)} disabled={cloudBusy || !api || queueAccountChanged}>
+                    {restoreId ? "继续发布" : "发布"}
                   </button>
-                  {cloudStatus && <p className="publish-feedback">{cloudStatus}</p>}
+                  {authorizeUpload}
+                  {cloudActions}
+                  <button className="secondary-inline" type="button" onClick={queryCloudImportResult}
+                    disabled={cloudBusy || !api || !cloudImportRequestIds.length}>查询结果</button>
+                  {cloudFeedback}
                 </div>
+                {cloudImportResults.length > 0 && <CloudImportResultTable results={cloudImportResults} />}
               </div>
             </section>
           </>
@@ -3038,6 +3420,35 @@ function CloudLabelPicker({
   );
 }
 
+function CombinationCoverage({ config, combinations }: { config: MixProjectConfig; combinations: MixCombination[] }) {
+  const counts = useMemo(() => {
+    if (!combinations.length) return [];
+    const slots = [...config.slots].sort((a, b) => a.sortOrder - b.sortOrder);
+    const result = slots.map(slot => {
+      const hits = new Map(slot.assets.map(asset => [asset.id, 0]));
+      for (const item of combinations) {
+        const id = item.slotAssets[slot.name]?.id;
+        if (hits.has(id)) hits.set(id, (hits.get(id) ?? 0) + 1);
+      }
+      const values = [...hits.values()];
+      const min = Math.min(...values);
+      const max = Math.max(...values);
+      return `${slot.name} 段 ${values.filter(Boolean).length}/${values.length} · ${min === max ? min : min + " 至 " + max} 次`;
+    });
+    for (const track of config.bgmTracks.filter(track => track.assets.length)) {
+      const pairs = new Set<string>();
+      for (const item of combinations) {
+        const music = item.bgmTracks?.find(t => t.id === track.id);
+        const opening = item.slotAssets[slots[0]?.name];
+        if (music && opening) pairs.add(JSON.stringify([opening.id, music.asset.id]));
+      }
+      result.push(`开头 × ${track.name} · ${pairs.size} 种搭配`);
+    }
+    return result;
+  }, [config, combinations]);
+  return <div className="coverage">{counts.map((text, i) => <span key={i}>{text}</span>)}</div>;
+}
+
 function CombinationTable({
   combinations,
   onPreview
@@ -3045,8 +3456,22 @@ function CombinationTable({
   combinations: MixCombination[];
   onPreview: (combination: MixCombination) => void;
 }) {
+  const [page, setPage] = useState(0);
+  const pages = Math.ceil(combinations.length / 200);
+  const current = Math.max(0, Math.min(page, pages - 1));
+  const table = useRef<HTMLDivElement>(null);
+  function changePage(next: number) {
+    setPage(next);
+    table.current?.scrollTo(0, 0);
+  }
   return (
-    <div className="table-wrap">
+    <>
+    {pages > 1 && <div className="combination-pages">
+      <button className="icon-command" type="button" disabled={!current} title="上一页" onClick={() => changePage(current - 1)}><ChevronLeft size={16} /></button>
+      <span>{current + 1} / {pages}</span>
+      <button className="icon-command" type="button" disabled={current + 1 >= pages} title="下一页" onClick={() => changePage(current + 1)}><ChevronRight size={16} /></button>
+    </div>}
+    <div className="table-wrap" ref={table}>
       <table>
         <thead>
           <tr>
@@ -3057,7 +3482,7 @@ function CombinationTable({
           </tr>
         </thead>
         <tbody>
-          {combinations.slice(0, 200).map((combination) => (
+          {combinations.slice(current * 200, (current + 1) * 200).map((combination) => (
             <tr key={combination.id}>
               <td>{combination.id}</td>
               <td>
@@ -3078,8 +3503,8 @@ function CombinationTable({
           ))}
         </tbody>
       </table>
-      {combinations.length > 200 && <p className="table-note">仅显示前 200 个组合。</p>}
     </div>
+    </>
   );
 }
 
@@ -3148,11 +3573,13 @@ function CloudVideoTable({
 
 function CloudImportTable({
   rows,
+  busy,
   onPatch,
   onPreview,
   resolveName
 }: {
   rows: CloudImportRow[];
+  busy: boolean;
   onPatch: (index: number, patch: Partial<CloudImportRow>) => void;
   onPreview: (row: CloudImportRow) => void;
   resolveName: (row: CloudImportRow, index: number) => string;
@@ -3186,21 +3613,24 @@ function CloudImportTable({
                 </div>
               </td>
               <td>
-                <input value={row.videoName} onChange={(event) => onPatch(index, { videoName: event.target.value })} />
+                <input disabled={busy || row.submitted || row.submissionUnconfirmed} value={row.videoName} onChange={(event) => onPatch(index, { videoName: event.target.value })} />
               </td>
               <td>{resolveName(row, index)}</td>
               <td>
                 <input
                   value={row.url}
+                  disabled={busy || row.submitted || row.submissionUnconfirmed}
                   placeholder="直传成功后自动填入；或手动填公网 URL"
                   onChange={(event) => onPatch(index, { url: event.target.value })}
                 />
               </td>
-              <td title={row.uploadError}>
-                {row.submitted ? "已提交" : row.uploadError ? "待重试" : row.url ? "待导入" : "待上传"}
+              <td title={row.fileError || row.uploadError || row.reviewIssues?.join("、")}>
+                {row.finalStatus === "success" ? "已入库" : row.finalStatus === "failed" ? "入库失败" :
+                  row.submitted ? "已提交" : row.submissionUnconfirmed ? "待核对" : row.fileError ? "文件异常" :
+                  heldForReview(row) ? "待复核" : row.uploadError ? "待重试" : row.url ? "待导入" : "待上传"}
               </td>
               <td>
-                <input value={row.thirdId} onChange={(event) => onPatch(index, { thirdId: event.target.value })} />
+                <input disabled={busy || row.submitted || row.submissionUnconfirmed} value={row.thirdId} onChange={(event) => onPatch(index, { thirdId: event.target.value })} />
               </td>
             </tr>
           ))}
@@ -3464,6 +3894,8 @@ function applyCloudUploadLedger(rows: CloudImportRow[], entries: CloudUploadLedg
       ...row,
       url: entry.url ?? row.url,
       submitted: entry.submitted,
+      requestId: entry.requestId,
+      submissionUnconfirmed: entry.submissionUnconfirmed,
       uploadError: entry.error
     };
   });
@@ -3590,11 +4022,11 @@ function mergeCloudImportRows(currentRows: CloudImportRow[], incomingRows: Cloud
 }
 
 function buildCloudImportRowsFromRows(rows: CloudImportRow[], publicUrlPrefix: string): CloudImportRow[] {
-  return rows.map((row) => ({
+  if (!publicUrlPrefix.trim()) return rows;
+  return rows.map((row) => row.submitted || row.submissionUnconfirmed ? row : ({
     ...row,
-    url: publicUrlPrefix.trim() ? joinPublicUrl(publicUrlPrefix, basename(row.localPath)) : row.url,
-    submitted: publicUrlPrefix.trim() ? false : row.submitted,
-    uploadError: publicUrlPrefix.trim() ? undefined : row.uploadError
+    url: joinPublicUrl(publicUrlPrefix, basename(row.localPath)),
+    uploadError: undefined
   }));
 }
 

@@ -16,6 +16,7 @@ import type {
   RemoteMixSettingsView
 } from "../../src/shared/types.js";
 import { createCombinations } from "./combinator.js";
+import { inspectOutput } from "./outputQuality.js";
 import { getLegacyConfigPath, getTaskScopedConfigPath } from "./taskScopedConfig.js";
 import { WorkflowMonitorClient } from "./workflowMonitorClient.js";
 
@@ -132,6 +133,7 @@ export class RemoteMixClient extends EventEmitter {
       serverUrl: activeSettings.serverUrl,
       hasToken: Boolean(activeSettings.token),
       ok: Boolean(health.ok && activeSettings.token),
+      combinationPipelineVersion: health.combinationPipelineVersion,
       message: activeSettings.token ? `已连接服务器：${health.workspaceRoot}` : "服务器可访问，请填写 Token 后使用服务器混剪"
     };
   }
@@ -158,6 +160,9 @@ export class RemoteMixClient extends EventEmitter {
       if (!supportsCombinationPipeline(health)) {
         throw new Error("服务器混剪引擎较旧，无法保证开头素材轮换；请先更新服务器后再开始混剪。");
       }
+      if (config.combinationAlgorithmVersion && config.combinationAlgorithmVersion > Number(health.combinationPipelineVersion)) {
+        throw new Error("服务器组合引擎与预览不一致，请重新测试连接后确认组合，或切换为本机混剪。");
+      }
       if (!supportsAudioPipeline(health)) {
         throw new Error("服务器混剪引擎较旧，无法保证 BGM 原始响度、完整音轨和音画同步；请先更新服务器后再开始混剪。");
       }
@@ -176,7 +181,8 @@ export class RemoteMixClient extends EventEmitter {
         config.maxCombinations,
         config.outputNamePattern,
         config.bgmTracks,
-        config.combinationAlgorithmVersion
+        config.combinationAlgorithmVersion,
+        config
       )) {
         if (config.exportMode !== "draft") await assertOutputAvailable(combination.targetVideoPath);
       }
@@ -507,10 +513,22 @@ export class RemoteMixClient extends EventEmitter {
     if (response.files.length === 0) {
       throw new Error("服务器任务已完成，但没有返回可下载的 MP4 成片");
     }
+    const expected = originalConfig.qualityCheck ? createCombinations(
+      originalConfig.slots, originalConfig.bgmAssets, originalConfig.outputDir,
+      originalConfig.maxCombinations ?? 100, originalConfig.outputNamePattern, originalConfig.bgmTracks,
+      originalConfig.combinationAlgorithmVersion, originalConfig
+    ) : [];
+    if (expected.length) {
+      const names = new Set(response.files.map(file => file.name));
+      const failed = new Set(completedSnapshot.failures.map(item => item.combinationId));
+      const missing = expected.find(item => !failed.has(item.id) && !names.has(path.basename(item.targetVideoPath)));
+      if (missing) throw new Error("回传清单缺少预期成片：" + path.basename(missing.targetVideoPath));
+    }
     const localVideosDir = path.join(originalConfig.outputDir, "videos");
     await fs.mkdir(localVideosDir, { recursive: true });
     const signal = this.transferController.signal;
     const pendingFiles = [];
+    const verifyLocal = new Set<string>();
     for (const file of response.files) {
       const targetPath = path.join(localVideosDir, path.basename(file.name));
       const existing = await fs.stat(targetPath).catch((error: NodeJS.ErrnoException) => {
@@ -518,6 +536,7 @@ export class RemoteMixClient extends EventEmitter {
         throw error;
       });
       if (existing?.isFile() && existing.size === file.size) {
+        verifyLocal.add(file.name);
         this.downloadedOutputs.set(targetPath, file.size);
         continue;
       }
@@ -551,6 +570,22 @@ export class RemoteMixClient extends EventEmitter {
         void monitor?.update({ stage: "output_download", status: "active", progress: { message } });
       }, signal);
       this.downloadedOutputs.set(targetPath, file.size);
+    }
+    // Older servers do not return quality reports. Also verify files reused
+    // during a download recovery, since they did not travel in this transfer.
+    if (originalConfig.qualityCheck && (!completedSnapshot.qualityReviews || verifyLocal.size)) {
+      const names = new Set(response.files.map(file => file.name));
+      const reviews = [...(completedSnapshot.qualityReviews ?? [])];
+      for (const item of expected) {
+        signal.throwIfAborted();
+        const fileName = path.basename(item.targetVideoPath);
+        if (completedSnapshot.qualityReviews && !verifyLocal.has(fileName)) continue;
+        if (!names.has(fileName) || reviews.some(review => review.combinationId === item.id)) continue;
+        this.emitSnapshot({ ...this.snapshot, message: "正在质检回传成片：" + fileName });
+        const { issues } = await inspectOutput(item.targetVideoPath, signal).catch(() => ({ issues: ["回传质检未完成"] }));
+        if (issues.length) reviews.push({ combinationId: item.id, issues });
+      }
+      completedSnapshot = { ...completedSnapshot, qualityReviews: reviews };
     }
     signal.throwIfAborted();
     this.emitSnapshot({

@@ -24,7 +24,7 @@ describe("createCombinations", () => {
     expect(combinations).toHaveLength(4);
     expect(combinations.map((item) => item.slotAssets.A.name)).toEqual(["a1.mp4", "a2.mp4", "a1.mp4", "a2.mp4"]);
     expect(combinations.map((item) => item.slotAssets.B.name)).toEqual(["b1.mp4", "b2.mp4", "b2.mp4", "b1.mp4"]);
-    expect(combinations.map((item) => item.bgm?.name)).toEqual(["m1.mp3", "m2.mp3", "m1.mp3", "m2.mp3"]);
+    expect(combinations.map((item) => item.bgm?.name)).toEqual(["m1.mp3", "m2.mp3", "m2.mp3", "m1.mp3"]);
   });
 
   it("alternates two opening assets across a 40-video batch even when later slots have many assets", () => {
@@ -111,6 +111,57 @@ describe("createCombinations", () => {
       "a1.mp4|b2.mp4|c1.mp4",
       "a2.mp4|b2.mp4|c1.mp4"
     ]);
+  });
+
+  it("v5 的每个截断位置各段用量差不超过 1，完整跑完不重不漏", () => {
+    for (const sizes of [[2, 50], [2, 50, 2], [2, 4, 8], [5, 6, 12], [6, 4, 5, 3], [3, 3, 3, 3], [1, 2, 10, 12], [10, 10, 10]]) {
+      const slots = sizes.map((n, i) => slot(String(i), i, n));
+      const all = createCombinations(slots, [], "/out");
+      expect(new Set(all.map(combinationKey)).size).toBe(sizes.reduce((product, n) => product * n, 1));
+      const counts = slots.map(s => Object.fromEntries(s.assets.map(a => [a.name, 0])));
+      for (const item of all) {
+        for (const [i, count] of counts.entries()) {
+          count[item.slotAssets[String(i)].name]++;
+          const values = Object.values(count);
+          expect(Math.max(...values) - Math.min(...values)).toBeLessThanOrEqual(1);
+        }
+      }
+    }
+  });
+
+  it("相同候选数的第三段不再跟开头固定配对，小池换组不会连续显示相同首条", () => {
+    const combos = createCombinations([slot("A",0,10),slot("B",1,10),slot("C",2,10)], [], "/out", 100);
+    expect(new Set(combos.map(row => [row.slotAssets.A.id,row.slotAssets.C.id].join("/"))).size).toBe(100);
+    const small = [slot("A",0,2),slot("B",1,2)];
+    const first = Array.from({length: 4}, (_, combinationSeed) =>
+      combinationKey(createCombinations(small, [], "/out", 1, "", [], 5, {combinationSeed})[0]));
+    expect(new Set(first).size).toBe(4);
+  });
+
+  it("2 个开头、50 个主体的前 10 条覆盖 10 个主体，全批开头与音乐四组各 25 条", () => {
+    const slots = [slot("A", 0, 2), slot("B", 1, 50)];
+    const music = [audio("m1"), audio("m2")];
+    const all = createCombinations(slots, music, "/out", 100);
+    expect(new Set(all.slice(0, 10).map(c => c.slotAssets.B.id)).size).toBe(10);
+    expect(Object.values(countNames(all.map(c => c.slotAssets.A.id + c.bgm?.id)))).toEqual([25, 25, 25, 25]);
+    const old = createCombinations(slots, music, "/out", 10, "", [], 4);
+    expect(new Set(old.map(c => c.slotAssets.B.id)).size).toBe(6);
+    expect(old.map(c => c.bgm?.id)).toEqual(Array(5).fill(["m1", "m2"]).flat());
+  });
+
+  it("测开头模式组内固定主体和音乐，换序后可重复相同组合", () => {
+    const slots = [slot("A", 0, 3), slot("B", 1, 6), slot("C", 2, 3)];
+    const make = (seed: number) => createCombinations(slots, [audio("m1"), audio("m2")], "/out", 54, "", [], 5,
+      { combinationMode: "opening", combinationSeed: seed });
+    const all = make(42);
+    expect(all).toEqual(make(42));
+    expect(all).not.toEqual(make(43));
+    expect(new Set(all.map(combinationKey)).size).toBe(54);
+    for (let i = 0; i < all.length; i += 3) {
+      const group = all.slice(i, i + 3);
+      expect(new Set(group.map(c => c.slotAssets.A.id)).size).toBe(3);
+      expect(new Set(group.map(c => [c.slotAssets.B.id, c.slotAssets.C.id, c.bgm?.id].join("|"))).size).toBe(1);
+    }
   });
 
   it("selects one candidate from every bgm track", () => {

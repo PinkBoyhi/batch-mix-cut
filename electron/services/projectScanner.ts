@@ -70,6 +70,7 @@ export async function scanProject(projectDir: string, templateDraftOverride?: st
     projectDir,
     outputDir,
     combinationAlgorithmVersion: CURRENT_COMBINATION_ALGORITHM_VERSION,
+    qualityCheck: true,
     workflowTitle: path.basename(projectDir),
     slots,
     bgmAssets,

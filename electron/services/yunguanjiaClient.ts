@@ -28,7 +28,20 @@ const CONFIG_FILE = "yunguanjia-cloud.json";
 const TOKEN_REFRESH_SKEW_MS = 10 * 60 * 1000;
 const LOCAL_UPLOAD_RETRY_ATTEMPTS = 3;
 const LOCAL_UPLOAD_RETRY_DELAY_MS = 1_000;
-const LOCAL_UPLOAD_SOCKET_TIMEOUT_MS = 10 * 60 * 1000;
+const LOCAL_UPLOAD_SOCKET_TIMEOUT_MS = 90_000;
+const CLOUD_API_TIMEOUT_MS = 30_000;
+
+class UploadAuthorizationExpired extends Error {
+  constructor() {
+    super("云管家上传授权已失效，请重新获取上传授权后继续发布。");
+  }
+}
+
+function checkUploadAuthorization(status: number, info = ""): void {
+  if (status === 401 || /登录状态已失效|上传授权已失效|网页上传 Token 已失效|请重新登录/.test(info)) {
+    throw new UploadAuthorizationExpired();
+  }
+}
 const DEFAULT_OPEN_API_BASE_URL = decodeDefault([104, 116, 116, 112, 115, 58, 47, 47, 115, 117, 99, 97, 105, 119, 97, 110, 103, 45, 111, 112, 101, 110, 45, 97, 112, 105, 46, 115, 117, 99, 97, 105, 99, 108, 111, 117, 100, 46, 99, 111, 109]);
 const DEFAULT_COMPANY_KEY = decodeDefault([102, 49, 51, 98, 56, 50, 97, 53, 102, 101, 50, 98, 53, 53, 53, 102, 57, 56, 57, 101, 97, 57, 54, 50, 50, 48, 49, 49, 55, 49, 55, 57]);
 const DEFAULT_COMPANY_SECRET = decodeDefault([71, 79, 67, 115, 100, 103, 99, 52, 66, 48, 97, 54, 97, 79, 84, 108, 49, 97, 89, 66, 86, 107, 83, 119, 56, 73, 90, 106, 105, 100, 76, 75, 99, 55, 76, 104, 53, 49, 107, 111]);
@@ -58,9 +71,12 @@ export interface CloudUploadProgressEvent {
 }
 
 export interface CloudUploadExecutionControl {
+  accountKey?: string;
+  isStopped?: () => boolean;
   isPauseRequested: () => boolean;
   waitUntilResumed: () => Promise<void>;
   onUploaded?: (video: CloudLocalUploadVideo, uploaded: CloudLocalUploadJob["uploaded"][number]) => Promise<void>;
+  beforeSubmit?: (videos: CloudImportVideo[]) => Promise<void>;
 }
 
 interface CloudResponse<T> {
@@ -72,6 +88,8 @@ interface CloudResponse<T> {
 }
 
 export class YunguanjiaClient {
+  private settingsQueue = Promise.resolve();
+
   constructor(private readonly getUserDataDir: () => string) {}
 
   async getSettingsView(): Promise<CloudSettingsView> {
@@ -92,8 +110,7 @@ export class YunguanjiaClient {
   }
 
   async saveSettings(settings: CloudSettings): Promise<CloudSettingsView> {
-    const current = await this.readSettings();
-    const next: StoredCloudSettings = {
+    const next = await this.updateSettings((current) => ({
       baseUrl: normalizeBaseUrl(settings.baseUrl || current.baseUrl || DEFAULT_OPEN_API_BASE_URL),
       companyKey: settings.companyKey.trim() || current.companyKey || DEFAULT_COMPANY_KEY,
       companySecret: settings.companySecret?.trim() || current.companySecret || DEFAULT_COMPANY_SECRET,
@@ -101,15 +118,13 @@ export class YunguanjiaClient {
       accountName: settings.accountName?.trim(),
       accountLogin: settings.accountLogin?.trim(),
       uploadBaseUrl: normalizeUploadBaseUrl(settings.uploadBaseUrl || current.uploadBaseUrl),
-      uploadToken: settings.uploadToken?.trim() || current.uploadToken || ""
-    };
-    await this.writeSettings(next);
+      uploadToken: settings.uploadToken?.trim() || (settings.accountKey.trim() === current.accountKey ? current.uploadToken : "") || ""
+    }));
     return toSettingsView(next);
   }
 
   async logout(): Promise<CloudSettingsView> {
-    const current = await this.readSettings();
-    const next: StoredCloudSettings = {
+    const next = await this.updateSettings((current) => ({
       baseUrl: current.baseUrl,
       companyKey: current.companyKey,
       companySecret: current.companySecret,
@@ -120,32 +135,47 @@ export class YunguanjiaClient {
       uploadToken: "",
       accessToken: undefined,
       accessTokenExpiresAt: undefined
-    };
-    await this.writeSettings(next);
+    }));
     return toSettingsView(next);
   }
 
   async testConnection(): Promise<{ ok: true }> {
     const settings = await this.ensureReadySettings(false);
-    await this.writeSettings({ ...settings, accessToken: undefined, accessTokenExpiresAt: undefined });
     await this.getAccessToken({ ...settings, accessToken: undefined, accessTokenExpiresAt: undefined });
+    if (settings.uploadToken) await this.checkUploadConnection(settings);
     return { ok: true };
+  }
+
+  async checkUploadConnection(settings?: StoredCloudSettings): Promise<void> {
+    const current = settings ?? await this.readSettings();
+    if (!current.uploadToken) throw new Error("尚未获取云管家上传授权");
+    try {
+      await this.resolveWebUploadBaseUrl(current, normalizeUploadBaseUrl(current.uploadBaseUrl));
+    } catch (error) {
+      if (error instanceof UploadAuthorizationExpired) await this.clearExpiredUploadToken(current);
+      throw error;
+    }
+  }
+
+  private async clearExpiredUploadToken(expired: StoredCloudSettings): Promise<void> {
+    await this.updateSettings((current) => current.uploadToken === expired.uploadToken
+      ? { ...current, uploadToken: "" }
+      : current);
   }
 
   async verifyPhone(phoneInput: string): Promise<CloudSettingsView> {
     const phone = normalizePhone(phoneInput);
-    const settings = await this.ensureReadySettings(false);
     const matchedAccount = await this.findOpenApiAccountByPhone(phone);
     if (!matchedAccount) {
       throw new Error("没有匹配到该手机号对应的云管家账号，请确认手机号是否在当前 companyKey 下。");
     }
-    const next: StoredCloudSettings = {
-      ...settings,
+    const next = await this.updateSettings((current) => ({
+      ...current,
       accountKey: matchedAccount.accountKey,
+      uploadToken: current.accountKey && current.accountKey !== matchedAccount.accountKey ? "" : current.uploadToken,
       accountName: matchedAccount.name || phone,
       accountLogin: matchedAccount.account || phone
-    };
-    await this.writeSettings(next);
+    }));
     return toSettingsView(next);
   }
 
@@ -173,7 +203,7 @@ export class YunguanjiaClient {
     return data.rawUrl;
   }
 
-  async importVideos(videos: CloudImportVideo[]): Promise<CloudImportJob> {
+  async importVideos(videos: CloudImportVideo[], expectedAccount?: string): Promise<CloudImportJob> {
     if (videos.length === 0) {
       throw new Error("请选择要导入云管家的视频");
     }
@@ -206,9 +236,9 @@ export class YunguanjiaClient {
     }));
     const data = await this.request<{ errorList?: CloudImportJob["errorList"]; requestId?: string }>("/openapi/video/import", {
       videoJSON: JSON.stringify(payload)
-    });
+    }, { expectedAccount });
 
-    if (!data.requestId) {
+    if (!data.requestId?.trim()) {
       throw new Error("云管家没有返回导入 requestId");
     }
 
@@ -231,6 +261,7 @@ export class YunguanjiaClient {
     }
 
     const settings = await this.ensureReadySettings(true);
+    if (control?.accountKey && settings.accountKey !== control.accountKey) throw new Error("云管家账号已变更，请切回原账号");
     if (!settings.uploadToken?.trim()) {
       throw new Error("本地成片直传需要云管家上传授权。当前 OpenAPI accessToken 只能导入公网 URL，不能上传本地 mp4。");
     }
@@ -239,6 +270,7 @@ export class YunguanjiaClient {
     const skipped: NonNullable<CloudLocalUploadJob["skipped"]> = [];
     for (const [index, video] of videos.entries()) {
       await waitForCloudUploadResume(control, onProgress, index, videos.length, video);
+      if (control?.isStopped?.()) return { uploaded, skipped, submissionError: "窗口已关闭，任务已暂停" };
       onProgress?.({ index, total: videos.length, videoName: video.videoName, phase: "preparing" });
       const validationError = validateLocalUploadVideo(video, index);
       if (validationError) {
@@ -251,10 +283,17 @@ export class YunguanjiaClient {
         uploadPath = await this.prepareUploadFile(video);
         const url = await retryLocalUpload(() => this.uploadLocalFileByWebApi(settings, uploadPath, (bytesUploaded, bytesTotal) => {
           onProgress?.({ index, total: videos.length, videoName: video.videoName, phase: "uploading", bytesUploaded, bytesTotal });
+        }), (attempt) => onProgress?.({
+          index, total: videos.length, videoName: video.videoName, phase: "uploading",
+          message: `连接中断，正在重试 ${attempt}/${LOCAL_UPLOAD_RETRY_ATTEMPTS}：${video.videoName}`
         }));
         const uploadedItem = { localPath: video.localPath, videoName: video.videoName, url };
         uploaded.push(uploadedItem);
-        await control?.onUploaded?.(video, uploadedItem);
+        try {
+          await control?.onUploaded?.(video, uploadedItem);
+        } catch {
+          return { uploaded, skipped, submissionError: "无法保存上传进度，请检查磁盘后继续" };
+        }
         onProgress?.({
           index,
           total: videos.length,
@@ -267,6 +306,13 @@ export class YunguanjiaClient {
         const reason = toErrorMessage(error);
         skipped.push({ localPath: video.localPath, videoName: video.videoName, reason });
         onProgress?.({ index, total: videos.length, videoName: video.videoName, phase: "failed", message: reason });
+        if (error instanceof UploadAuthorizationExpired) {
+          await this.clearExpiredUploadToken(settings);
+          return { uploaded, skipped, submissionError: reason, requiresUploadAuthorization: true };
+        }
+        if (isTransportError(error)) {
+          return { uploaded, skipped, submissionError: "多次连接云管家失败，已停止本批。网络恢复后可继续发布。" };
+        }
       } finally {
         if (uploadPath !== video.localPath) {
           await fs.unlink(uploadPath).catch(() => undefined);
@@ -297,13 +343,23 @@ export class YunguanjiaClient {
         twoLevelTypeId: video.twoLevelTypeId,
         labelIds: video.labelIds,
         videoRight: video.videoRight,
+        thirdId: video.thirdId,
         url: uploadedUrls.get(video.localPath) ?? ""
       }));
+    if (control?.isStopped?.()) return { uploaded, skipped, submissionError: "窗口已关闭，任务已暂停" };
+    if ((await this.readSettings()).accountKey !== settings.accountKey) {
+      return { uploaded, skipped, submissionError: "云管家账号已变更，请核对账号后再发布。" };
+    }
     try {
-      const importJob = await this.importVideos(importPayload);
+      await control?.beforeSubmit?.(importPayload);
+    } catch {
+      return { uploaded, skipped, submissionError: "无法保存提交记录，已暂停导入，请检查输出目录权限和磁盘空间。" };
+    }
+    try {
+      const importJob = await this.importVideos(importPayload, settings.accountKey);
       return { uploaded, skipped, importJob };
     } catch (error) {
-      return { uploaded, skipped, submissionError: toErrorMessage(error) };
+      return { uploaded, skipped, submissionError: toErrorMessage(error), submissionUnconfirmed: true };
     }
   }
 
@@ -323,7 +379,7 @@ export class YunguanjiaClient {
     return tempPath;
   }
 
-  async queryImportResult(requestId: string, pageNo = 1, pageSize = 20): Promise<CloudPage<CloudImportResult>> {
+  async queryImportResult(requestId: string, pageNo = 1, pageSize = 20, expectedAccount?: string): Promise<CloudPage<CloudImportResult>> {
     if (!requestId.trim()) {
       throw new Error("缺少导入 requestId");
     }
@@ -331,7 +387,7 @@ export class YunguanjiaClient {
       requestId: requestId.trim(),
       pageNo,
       pageSize
-    });
+    }, { expectedAccount });
   }
 
   private async uploadLocalFileByWebApi(
@@ -396,27 +452,26 @@ export class YunguanjiaClient {
         }
         lastError = new Error("云管家没有返回真实上传域名");
       } catch (error) {
+        if (error instanceof UploadAuthorizationExpired) throw error;
         lastError = error;
       }
     }
 
-    const message = lastError instanceof Error ? lastError.message : String(lastError ?? "");
-    if (message.includes("登录状态已失效") || message.includes("网页上传 Token 已失效")) {
-      throw new Error("上传授权已失效，请重新点击“自动获取上传授权”后再发布。");
-    }
     throw lastError instanceof Error ? lastError : new Error("云管家没有返回真实上传域名，请重新获取上传授权后再试。");
   }
 
   private async request<T>(
     endpoint: string,
     body: Record<string, unknown>,
-    options: { retried?: boolean; requireAccountKey?: boolean } = {}
+    options: { retried?: boolean; requireAccountKey?: boolean; expectedAccount?: string } = {}
   ): Promise<T> {
     const settings = await this.ensureReadySettings(options.requireAccountKey ?? true);
+    if (options.expectedAccount && options.expectedAccount !== settings.accountKey) throw new Error("云管家账号已变更，请切回原账号");
     const accessToken = await this.getAccessToken(settings);
     const headers = this.createHeaders(settings, accessToken, body, options.requireAccountKey ?? true);
     const url = `${settings.baseUrl}${endpoint}`;
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(CLOUD_API_TIMEOUT_MS),
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -430,7 +485,9 @@ export class YunguanjiaClient {
       if (options.retried) {
         throw new Error(payload.info || "云管家 access_token 无效");
       }
-      await this.writeSettings({ ...settings, accessToken: undefined, accessTokenExpiresAt: undefined });
+      await this.updateSettings((current) => current.accessToken === accessToken
+        ? { ...current, accessToken: undefined, accessTokenExpiresAt: undefined }
+        : current);
       return this.request<T>(endpoint, body, { ...options, retried: true });
     }
 
@@ -449,6 +506,7 @@ export class YunguanjiaClient {
     const authHeaders = this.createHeaders(settings, undefined, {});
     const url = `${settings.baseUrl}/openapi/auth/access_token`;
     const response = await fetch(url, {
+      signal: AbortSignal.timeout(CLOUD_API_TIMEOUT_MS),
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -461,13 +519,13 @@ export class YunguanjiaClient {
       throw new Error(payload.info || "获取云管家 access_token 失败");
     }
 
-    const next: StoredCloudSettings = {
-      ...settings,
-      accessToken: payload.data.accessToken,
-      accessTokenExpiresAt: Date.now() + 24 * 60 * 60 * 1000
-    };
-    await this.writeSettings(next);
-    return payload.data.accessToken;
+    const accessToken = payload.data.accessToken;
+    await this.updateSettings((current) => {
+      if (current.companyKey !== settings.companyKey || current.baseUrl !== settings.baseUrl ||
+          current.companySecret !== settings.companySecret || current.accountKey !== settings.accountKey) return current;
+      return { ...current, accessToken, accessTokenExpiresAt: Date.now() + 24 * 60 * 60 * 1000 };
+    });
+    return accessToken;
   }
 
   private async findOpenApiAccountByPhone(phone: string): Promise<CloudAccount | undefined> {
@@ -547,10 +605,25 @@ export class YunguanjiaClient {
     }
   }
 
-  private async writeSettings(settings: StoredCloudSettings): Promise<void> {
-    const filePath = this.configPath();
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, `${JSON.stringify(settings, null, 2)}\n`, "utf8");
+  // Different task tabs refresh API access and web upload authorization independently.
+  private updateSettings(update: (current: StoredCloudSettings) => StoredCloudSettings): Promise<StoredCloudSettings> {
+    const operation = this.settingsQueue.then(async () => {
+      const current = await this.readSettings();
+      const next = update(current);
+      if (next === current) return current;
+      const filePath = this.configPath();
+      const temporary = `${filePath}.${crypto.randomUUID()}.tmp`;
+      await fs.mkdir(path.dirname(filePath), { recursive: true });
+      try {
+        await fs.writeFile(temporary, `${JSON.stringify(next, null, 2)}\n`, { mode: 0o600 });
+        await fs.rename(temporary, filePath);
+      } finally {
+        await fs.unlink(temporary).catch(() => undefined);
+      }
+      return next;
+    });
+    this.settingsQueue = operation.then(() => undefined, () => undefined);
+    return operation;
   }
 
   private configPath(): string {
@@ -629,6 +702,7 @@ function emptySettings(): StoredCloudSettings {
 }
 
 function parseUploadResponse(response: { status: number; text: string }, url: string): CloudResponse<Record<string, unknown>> {
+  checkUploadAuthorization(response.status);
   let payload: CloudResponse<Record<string, unknown>>;
   try {
     payload = JSON.parse(response.text) as CloudResponse<Record<string, unknown>>;
@@ -636,8 +710,9 @@ function parseUploadResponse(response: { status: number; text: string }, url: st
     const preview = response.text.trim().slice(0, 80);
     throw new Error(`云管家上传接口返回了非 JSON 响应：HTTP ${response.status}，请求：${url}${preview ? `，响应：${preview}` : ""}`);
   }
+  checkUploadAuthorization(response.status, payload.info);
   if (response.status < 200 || response.status >= 300) {
-    throw new Error(payload.info || `云管家上传 HTTP 请求失败：${response.status}，请求：${url}`);
+    throw new Error(`云管家上传 HTTP ${response.status}：${payload.info || "请求失败"}`);
   }
   return payload;
 }
@@ -744,8 +819,18 @@ async function postMultipartFile(
       },
       (response) => {
         const chunks: Buffer[] = [];
+        response.on("error", fail);
+        response.on("aborted", () => fail(new Error("云管家上传响应中断")));
+        response.on("close", () => {
+          if (!response.complete) fail(new Error("云管家上传响应中断"));
+        });
         response.on("data", (chunk: Buffer | string) => chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk)));
         response.on("end", () => {
+          if (!response.complete) return fail(new Error("云管家上传响应中断"));
+          if (!request.writableEnded) {
+            stream.destroy();
+            request.destroy();
+          }
           resolve({
             status: response.statusCode ?? 0,
             text: Buffer.concat(chunks).toString("utf8")
@@ -753,20 +838,28 @@ async function postMultipartFile(
         });
       }
     );
-    request.setTimeout(LOCAL_UPLOAD_SOCKET_TIMEOUT_MS, () => {
-      request.destroy(new Error("云管家上传连接长时间无响应"));
-    });
-    request.on("error", reject);
+    const stream = createReadStream(filePath);
+    function fail(error: Error) {
+      stream.destroy();
+      request.destroy();
+      reject(error);
+    }
+    request.setTimeout(LOCAL_UPLOAD_SOCKET_TIMEOUT_MS, () => fail(new Error("云管家上传连接长时间无响应")));
+    request.on("error", fail);
     for (const buffer of fieldBuffers) {
       request.write(buffer);
     }
     request.write(fileHeader);
-    const stream = createReadStream(filePath);
-    stream.on("error", (error) => request.destroy(error));
+    stream.on("error", fail);
     let uploaded = 0;
+    let lastReport = 0;
     stream.on("data", (chunk: Buffer | string) => {
       uploaded += Buffer.isBuffer(chunk) ? chunk.length : Buffer.byteLength(chunk);
-      onProgress?.(uploaded, fileSize);
+      const now = Date.now();
+      if (now - lastReport >= 200 || uploaded === fileSize) {
+        lastReport = now;
+        onProgress?.(uploaded, fileSize);
+      }
     });
     stream.on("end", () => request.end(trailer));
     stream.pipe(request, { end: false });
@@ -800,24 +893,28 @@ async function waitForCloudUploadResume(
   onProgress?.({ index, total, videoName: video.videoName, phase: "resumed", message: "上传已继续" });
 }
 
-async function retryLocalUpload<T>(operation: () => Promise<T>): Promise<T> {
+async function retryLocalUpload<T>(operation: () => Promise<T>, onRetry: (attempt: number) => void): Promise<T> {
   let lastError: unknown;
   for (let attempt = 1; attempt <= LOCAL_UPLOAD_RETRY_ATTEMPTS; attempt += 1) {
     try {
       return await operation();
     } catch (error) {
       lastError = error;
-      if (attempt >= LOCAL_UPLOAD_RETRY_ATTEMPTS || !isRetryableLocalUploadError(error)) {
+      if (attempt >= LOCAL_UPLOAD_RETRY_ATTEMPTS || !isTransportError(error)) {
         throw error;
       }
+      onRetry(attempt + 1);
       await delay(LOCAL_UPLOAD_RETRY_DELAY_MS * attempt);
     }
   }
   throw lastError instanceof Error ? lastError : new Error("云管家本地文件上传失败");
 }
 
-function isRetryableLocalUploadError(error: unknown): boolean {
-  return !/本地视频不存在|不是可上传的视频文件|上传授权已失效|登录状态已失效/.test(toErrorMessage(error));
+function isTransportError(error: unknown): boolean {
+  if (error instanceof UploadAuthorizationExpired) return false;
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return /ECONN|ETIMEDOUT|EAI_AGAIN|EPIPE|ENET|ENOTFOUND|EHOST|UND_ERR|fetch failed|timeout|timed out|socket hang up|响应中断|长时间无响应|HTTP[^0-9]*(408|429|5\d\d)/i
+    .test(`${code ?? ""} ${toErrorMessage(error)}`);
 }
 
 function toErrorMessage(error: unknown): string {
@@ -830,6 +927,7 @@ function delay(ms: number): Promise<void> {
 
 async function postWebApi<T>(url: string, token: string, body: Record<string, string | number | boolean>): Promise<T> {
   const response = await fetch(url, {
+    signal: AbortSignal.timeout(CLOUD_API_TIMEOUT_MS),
     method: "POST",
     headers: {
       "Content-Type": "application/x-www-form-urlencoded",
@@ -838,9 +936,6 @@ async function postWebApi<T>(url: string, token: string, body: Record<string, st
     body: encodeFormBody(body)
   });
   const payload = await parseWebResponse<T>(response, url);
-  if (payload.code === 0 && ["系统检测到您的网络环境变更，请重新登录", "登录状态已失效，请重新登录"].includes(payload.info)) {
-    throw new Error("上传授权已失效，请重新点击“自动获取上传授权”后再发布。");
-  }
   if (payload.code !== 1 && !payload.success) {
     throw new Error(payload.info || "云管家网页接口请求失败");
   }
@@ -871,6 +966,7 @@ function encodeFormBody(body: Record<string, string | number | boolean>): string
 }
 
 async function parseWebResponse<T>(response: Response, url: string): Promise<CloudResponse<T>> {
+  checkUploadAuthorization(response.status);
   const text = await response.text();
   let payload: CloudResponse<T>;
   try {
@@ -879,8 +975,9 @@ async function parseWebResponse<T>(response: Response, url: string): Promise<Clo
     const preview = text.trim().slice(0, 80);
     throw new Error(`云管家网页接口返回了非 JSON 响应：HTTP ${response.status}，请求：${url}${preview ? `，响应：${preview}` : ""}`);
   }
+  checkUploadAuthorization(response.status, payload.info);
   if (!response.ok) {
-    throw new Error(payload.info || `云管家网页 HTTP 请求失败：${response.status}，请求：${url}`);
+    throw new Error(`云管家网页 HTTP ${response.status}：${payload.info || "请求失败"}`);
   }
   return payload;
 }

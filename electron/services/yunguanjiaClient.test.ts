@@ -158,7 +158,7 @@ describe("YunguanjiaClient", () => {
     expect(submit).toHaveBeenCalledWith(expect.arrayContaining([
       expect.objectContaining({ videoName: "first" }),
       expect.objectContaining({ videoName: "last" })
-    ]));
+    ]), "account-key");
     expect(progress).toContain("broken:failed");
   });
 

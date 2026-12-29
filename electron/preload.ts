@@ -1,8 +1,6 @@
 import { contextBridge, ipcRenderer } from "electron";
 import type {
   AppApi,
-  CloudImportVideo,
-  CloudLocalUploadVideo,
   CloudUploadProgress,
   CloudPublishProfileInput,
   CloudSettings,
@@ -69,14 +67,20 @@ const api: AppApi = {
     ipcRenderer.invoke("cloud:list-video-labels", query),
   getCloudRawUrl: (videoId: number, isInner: 0 | 1) => ipcRenderer.invoke("cloud:get-raw-url", videoId, isInner),
   getCloudUploadLedger: (outputDir: string, localPaths: string[]) => ipcRenderer.invoke("cloud:get-upload-ledger", outputDir, localPaths),
-  importCloudVideos: (taskId: string, outputDir: string, videos: CloudImportVideo[]) =>
-    ipcRenderer.invoke("cloud:import-videos", taskId, outputDir, videos),
-  uploadCloudLocalVideos: (taskId: string, outputDir: string, videos: CloudLocalUploadVideo[]) =>
-    ipcRenderer.invoke("cloud:upload-local-videos", taskId, outputDir, videos),
+  listUploadTasks: (taskId) => ipcRenderer.invoke("cloud:queue-list", taskId),
+  saveUploadTask: (taskId, account, draft) => ipcRenderer.invoke("cloud:queue-save", taskId, account, draft),
+  restoreUploadTask: (taskId, id) => ipcRenderer.invoke("cloud:queue-restore", taskId, id),
+  removeUploadTask: (taskId, id) => ipcRenderer.invoke("cloud:queue-remove", taskId, id),
+  releaseUploadTask: (taskId) => ipcRenderer.invoke("cloud:queue-release", taskId),
+  reportCloudWait: (taskId, message) => ipcRenderer.invoke("cloud:report-wait", taskId, message),
+  importCloudVideos: (taskId, outputDir, videos, run) =>
+    ipcRenderer.invoke("cloud:import-videos", taskId, outputDir, videos, run),
+  uploadCloudLocalVideos: (taskId, outputDir, videos, run) =>
+    ipcRenderer.invoke("cloud:upload-local-videos", taskId, outputDir, videos, run),
   pauseCloudUpload: (taskId: string) => ipcRenderer.invoke("cloud:pause-upload", taskId),
   resumeCloudUpload: (taskId: string) => ipcRenderer.invoke("cloud:resume-upload", taskId),
-  queryCloudImportResult: (requestId: string, pageNo?: number, pageSize?: number) =>
-    ipcRenderer.invoke("cloud:query-import-result", requestId, pageNo, pageSize),
+  queryCloudImportResult: (requestId, pageNo, pageSize, queueId) =>
+    ipcRenderer.invoke("cloud:query-import-result", requestId, pageNo, pageSize, queueId),
   onJobUpdate: (callback: (update: TaskJobUpdate) => void) => {
     const listener = (_event: Electron.IpcRendererEvent, update: TaskJobUpdate) => callback(update);
     ipcRenderer.on("job:update", listener);

@@ -82,6 +82,9 @@ export interface MixProjectConfig {
   outputDir: string;
   audioPipelineVersion?: number;
   combinationAlgorithmVersion?: number;
+  combinationMode?: "balanced" | "opening";
+  combinationSeed?: number;
+  qualityCheck?: boolean;
   workflowTitle?: string;
   slots: SegmentSlot[];
   bgmAssets: AssetInfo[];
@@ -121,6 +124,11 @@ export interface JobFailure {
   phase: "video" | "draft" | "scan";
 }
 
+export interface QualityReview {
+  combinationId: string;
+  issues: string[];
+}
+
 export interface BatchJobSnapshot {
   id: string;
   status: JobStatus;
@@ -130,6 +138,7 @@ export interface BatchJobSnapshot {
   currentCombinationId?: string;
   message: string;
   failures: JobFailure[];
+  qualityReviews?: QualityReview[];
   recoveryAction?: "resume_download";
   startedAt?: string;
   pausedAt?: string;
@@ -375,8 +384,62 @@ export interface CloudLocalUploadVideo {
   thirdId?: string;
 }
 
+export interface CloudPublishRun {
+  id: string;
+  total: number;
+  held?: number;
+  accountKey: string;
+  queueId: string;
+  outputDir: string;
+  confirmedRetry?: boolean;
+}
+
+export interface CloudQueueRow {
+  localPath: string;
+  videoName: string;
+  url: string;
+  thirdId: string;
+  submitted?: boolean;
+  submissionUnconfirmed?: boolean;
+  uploadError?: string;
+  requestId?: string;
+  publishedName?: string;
+  finalStatus?: "success" | "failed";
+  reviewIssues?: string[];
+  approved?: boolean;
+  fileError?: string;
+}
+
+export interface CloudUploadTaskInput {
+  id?: string;
+  title: string;
+  outputDir: string;
+  profile: CloudPublishProfileInput;
+  rows: CloudQueueRow[];
+  requestIds: string[];
+}
+
+export interface CloudUploadTask extends CloudUploadTaskInput {
+  id: string;
+  updatedAt: string;
+}
+
+export interface CloudUploadTaskSummary {
+  id: string;
+  title: string;
+  updatedAt: string;
+  total: number;
+  submitted: number;
+  succeeded: number;
+  uncertain: number;
+  held: number;
+  failed: number;
+  inUse: boolean;
+}
+
 export interface CloudImportJob {
   requestId: string;
+  ledgerWarning?: string;
   errorList: Array<{
     index: number;
     videoName?: string;
@@ -397,14 +460,19 @@ export interface CloudLocalUploadJob {
   }>;
   importJob?: CloudImportJob;
   submissionError?: string;
+  submissionUnconfirmed?: boolean;
+  requiresUploadAuthorization?: boolean;
+  ledgerWarning?: string;
 }
 
 export type CloudUploadPauseState = "idle" | "running" | "pause_requested" | "paused";
 
 export interface CloudUploadLedgerEntry {
+  legacy?: boolean;
   localPath: string;
   url?: string;
   submitted: boolean;
+  submissionUnconfirmed?: boolean;
   error?: string;
   requestId?: string;
 }
@@ -421,6 +489,8 @@ export interface CloudUploadProgress {
   localPath?: string;
   uploadedUrl?: string;
   videos?: WorkflowVideoResult[];
+  queueId?: string;
+  settledRows?: CloudQueueRow[];
 }
 
 export interface CloudImportResult {
@@ -463,6 +533,7 @@ export interface RemoteMixSettings {
 export interface RemoteMixSettingsView {
   serverUrl: string;
   hasToken: boolean;
+  combinationPipelineVersion?: number;
   ok?: boolean;
   message?: string;
 }
@@ -518,14 +589,21 @@ export interface AppApi {
   }) => Promise<CloudVideoLabel[]>;
   getCloudRawUrl: (videoId: number, isInner: 0 | 1) => Promise<string>;
   getCloudUploadLedger: (outputDir: string, localPaths: string[]) => Promise<CloudUploadLedgerEntry[]>;
-  importCloudVideos: (taskId: string, outputDir: string, videos: CloudImportVideo[]) => Promise<CloudImportJob>;
-  uploadCloudLocalVideos: (taskId: string, outputDir: string, videos: CloudLocalUploadVideo[]) => Promise<CloudLocalUploadJob>;
+  listUploadTasks: (taskId: string) => Promise<CloudUploadTaskSummary[]>;
+  saveUploadTask: (taskId: string, accountKey: string, draft: CloudUploadTaskInput) => Promise<CloudUploadTask>;
+  restoreUploadTask: (taskId: string, id: string) => Promise<CloudUploadTask>;
+  removeUploadTask: (taskId: string, id: string) => Promise<void>;
+  releaseUploadTask: (taskId: string) => Promise<void>;
+  reportCloudWait: (taskId: string, message: string) => Promise<void>;
+  importCloudVideos: (taskId: string, outputDir: string, videos: CloudImportVideo[], run: CloudPublishRun) => Promise<CloudImportJob>;
+  uploadCloudLocalVideos: (taskId: string, outputDir: string, videos: CloudLocalUploadVideo[], run: CloudPublishRun) => Promise<CloudLocalUploadJob>;
   pauseCloudUpload: (taskId: string) => Promise<CloudUploadPauseState>;
   resumeCloudUpload: (taskId: string) => Promise<CloudUploadPauseState>;
   queryCloudImportResult: (
     requestId: string,
     pageNo?: number,
-    pageSize?: number
+    pageSize?: number,
+    queueId?: string
   ) => Promise<CloudPage<CloudImportResult>>;
   onJobUpdate: (callback: (update: TaskJobUpdate) => void) => () => void;
   onCloudProgress: (callback: (update: CloudUploadProgress) => void) => () => void;

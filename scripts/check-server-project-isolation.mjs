@@ -30,10 +30,8 @@ try {
   await waitForServer();
 
   const jobA1 = await startJob(makeConfig(projectA, "outputs-a1", "A1"));
-  await api(`/api/jobs/${jobA1.jobId}/pause`, { method: "POST" });
   const jobA2 = await startJob(makeConfig(projectA, "outputs-a2", "A2"));
   const jobB = await startJob(makeConfig(projectB, "outputs-b", "B"));
-  await api(`/api/jobs/${jobB.jobId}/pause`, { method: "POST" });
 
   const [snapshotA1, snapshotA2, snapshotB, health] = await Promise.all([
     readJob(jobA1.jobId),
@@ -41,18 +39,27 @@ try {
     readJob(jobB.jobId),
     fetch(`http://127.0.0.1:${port}/health`).then(assertJson)
   ]);
-  assert(snapshotA1.status === "paused", `项目 A 第一个任务应占用槽位，实际 ${snapshotA1.status}`);
+  assert(snapshotA1.status === "running", `项目 A 第一个任务应占用槽位，实际 ${snapshotA1.status}`);
   assert(snapshotA2.status === "queued", `同项目 A 第二个任务必须排队，实际 ${snapshotA2.status}`);
-  assert(snapshotB.status === "paused", `不同项目 B 应占用第二个槽位，实际 ${snapshotB.status}`);
+  assert(snapshotB.status === "running", `不同项目 B 应占用第二个槽位，实际 ${snapshotB.status}`);
   assert(health.activeJobs === 2 && health.queuedJobs === 1, `应为 2 个运行、1 个排队，实际 ${health.activeJobs}/${health.queuedJobs}`);
   assert(snapshotA2.message.includes("排队第 1/1 位"), `排队位置不正确：${snapshotA2.message}`);
+
+  await Promise.all([jobA1, jobB].map(job => api(`/api/jobs/${job.jobId}/pause`, { method: "POST" })));
+  await waitFor(async () => {
+    const states = await Promise.all([jobA1, jobB].map(job => readJob(job.jobId)));
+    return states.every(snapshot => snapshot.status === "paused");
+  }, 10_000, "当前成片完成后未进入暂停状态");
+  const paused = await fetch(`http://127.0.0.1:${port}/health`).then(assertJson);
+  assert(paused.activeJobs === 0 && paused.queuedJobs === 1, "暂停后应释放并发位并保留同项目排队任务");
+  assert((await readJob(jobA2.jobId)).status === "queued", "暂停期间同项目第二个任务不能抢占输出目录");
 
   await Promise.all([jobA1.jobId, jobA2.jobId, jobB.jobId].map((jobId) => api(`/api/jobs/${jobId}/stop`, { method: "POST" })));
   await waitFor(async () => {
     const snapshots = await Promise.all([jobA1.jobId, jobA2.jobId, jobB.jobId].map(readJob));
     return snapshots.every((snapshot) => ["idle", "completed", "failed"].includes(snapshot.status));
   }, 10_000, "临时验收任务停止超时");
-  console.log("服务器项目隔离验收通过：运行槽位为 project-a + project-b，同项目重复任务保持排队。");
+  console.log("服务器项目隔离验收通过：两个不同项目并发，暂停释放并发位，同项目重复任务保持排队。");
 } finally {
   if (server?.exitCode === null) {
     server.kill("SIGTERM");

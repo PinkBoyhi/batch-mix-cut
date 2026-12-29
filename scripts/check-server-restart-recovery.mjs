@@ -46,6 +46,7 @@ try {
   const completedAfterSecondRestart = await readJob(jobId);
   const outputsAfterSecondRestart = await api(`/api/jobs/${jobId}/outputs`);
   assert(completedAfterSecondRestart.status === "completed", "已完成任务在第二次重启后丢失");
+  assert(Array.isArray(completedAfterSecondRestart.qualityReviews) && !completedAfterSecondRestart.qualityReviews.length, "重启后质检结果异常");
   assert(outputsAfterSecondRestart.files.length === config.maxCombinations, "已完成任务重启后无法回传全部成片");
   console.log(`服务器重启恢复验收通过：保留崩溃前 ${completedBeforeCrash} 条，原任务 ${jobId} 已续跑并完成 ${completed.completed} 条。`);
 } finally {
@@ -87,6 +88,8 @@ async function createProject() {
     projectDir: root,
     outputDir: path.join(root, "outputs"),
     workflowTitle: "服务器重启恢复验收",
+    combinationAlgorithmVersion: 5,
+    qualityCheck: true,
     slots: [{ name: "开头", assets, sortOrder: 0 }],
     bgmAssets: [],
     bgmRange: { fadeInSeconds: 0, fadeOutSeconds: 0 },

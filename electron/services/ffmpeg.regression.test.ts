@@ -10,6 +10,7 @@ import { buildFinalAudioFilterChain, exportVideo, resolveOutputFrameRate } from 
 import { getFfmpegPath, getFfprobePath } from "./ffmpegBinaries.js";
 import { probeAsset } from "./mediaProbe.js";
 import { createCombinations } from "./combinator.js";
+import { inspectOutput } from "./outputQuality.js";
 
 const exec = promisify(execFile);
 let dir: string;
@@ -52,6 +53,37 @@ async function volume(filePath: string) {
 }
 
 describe("export integrity and user controls", () => {
+  it("checks encoded video for black, frozen and silent intervals without flagging a moving clip", async () => {
+    for (const [name, image, sound, expected] of [
+      ["motion", "testsrc2", "sine", ""],
+      ["black", "color=black", "sine", "疑似黑屏"],
+      ["still", "color=red", "sine", "疑似停帧"],
+      ["quiet", "testsrc2", "anullsrc", "连续静音"]
+    ]) {
+      const file = path.join(dir, name + ".mp4");
+      await exec(getFfmpegPath(), ["-y", "-f", "lavfi", "-i", image, "-f", "lavfi", "-i", sound,
+        "-t", "2.2", "-c:v", "libx264", "-preset", "ultrafast", "-c:a", "aac", file]);
+      const { issues } = await inspectOutput(file, new AbortController().signal);
+      if (expected) expect(issues.join()).toContain(expected);
+      else expect(issues).toEqual([]);
+    }
+  }, 30000);
+
+  it("flags the frozen tail of a longer spoken audio track but keeps the full MP4 for review", async () => {
+    const first = path.join(dir, "tail.mp4");
+    const second = path.join(dir, "next.mp4");
+    await exec(getFfmpegPath(), ["-y", "-f", "lavfi", "-i", "testsrc2=size=320x240:rate=30:duration=1",
+      "-f", "lavfi", "-i", "sine=duration=1.6", "-c:v", "libx264", "-c:a", "aac", first]);
+    await makeVideo(second);
+    const project = config(asset(first));
+    project.slots.push({ name: "B", sortOrder: 1, assets: [asset(second)] });
+    project.qualityCheck = true;
+    const clip = combination(project);
+    const issues: string[] = [];
+    await exportVideo(project, clip, found => issues.push(...found)).promise;
+    expect(issues.join()).toContain("疑似停帧");
+    expect((await probeAsset(asset(clip.targetVideoPath))).audioDurationSeconds).toBeGreaterThan(2.5);
+  }, 30000);
   it("defaults old projects to 30 FPS and exports a requested 60 FPS video", async () => {
     expect(resolveOutputFrameRate(undefined)).toBe(30);
     expect(resolveOutputFrameRate(30)).toBe(30);

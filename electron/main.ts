@@ -21,10 +21,11 @@ import { probeAsset } from "./services/mediaProbe.js";
 import { YunguanjiaClient } from "./services/yunguanjiaClient.js";
 import { CloudPublishProfileStore } from "./services/cloudPublishProfiles.js";
 import { CloudUploadLedgerStore } from "./services/cloudUploadLedger.js";
+import { CloudUploadQueue } from "./services/cloudUploadQueue.js";
 import { CloudUploadPauseGate } from "./services/cloudUploadPauseGate.js";
 import { RemoteMixClient } from "./services/remoteMixClient.js";
 import { WorkflowMonitorClient } from "./services/workflowMonitorClient.js";
-import { monitorCloudImport } from "./services/cloudImportMonitor.js";
+import { CloudRunMonitor, monitorCloudImport } from "./services/cloudImportMonitor.js";
 import { UpdateManager } from "./services/updateManager.js";
 import { assetId, isVideoFile, naturalCompare } from "./utils/path.js";
 import type {
@@ -35,7 +36,9 @@ import type {
   CloudImportJob,
   CloudLocalUploadVideo,
   CloudUploadProgress,
+  CloudUploadTaskInput,
   CloudPublishProfileInput,
+  CloudPublishRun,
   CloudSettings,
   CloudSettingsView,
   CloudVideoListQuery,
@@ -49,7 +52,18 @@ const __dirname = path.dirname(__filename);
 const { autoUpdater } = electronUpdater;
 const cloudClient = new YunguanjiaClient(() => app.getPath("userData"));
 const cloudPublishProfileStore = new CloudPublishProfileStore(() => app.getPath("userData"));
-const cloudUploadLedgerStore = new CloudUploadLedgerStore();
+const legacyLedger = new CloudUploadLedgerStore();
+const accountLedgers = new Map<string, CloudUploadLedgerStore>();
+function uploadLedger(account: string) {
+  if (!account) throw new Error("请先登录云管家");
+  let ledger = accountLedgers.get(account);
+  if (!ledger) {
+    ledger = new CloudUploadLedgerStore(account);
+    accountLedgers.set(account, ledger);
+  }
+  return ledger;
+}
+const uploadQueue = new CloudUploadQueue(() => app.getPath("userData"));
 const updateManager = new UpdateManager(app.getVersion(), {
   platform: process.platform,
   isPackaged: app.isPackaged,
@@ -72,6 +86,7 @@ interface TaskRuntime {
   jobManager: JobManager;
   remoteMixClient: RemoteMixClient;
   monitorClient: WorkflowMonitorClient;
+  cloudRun?: CloudRunMonitor;
   currentConfig?: MixProjectConfig;
 }
 
@@ -138,6 +153,7 @@ function createWindow(): BrowserWindow {
     const runtimePrefix = `${webContentsId}:`;
     for (const runtimeKey of taskRuntimes.keys()) {
       if (runtimeKey.startsWith(runtimePrefix)) {
+        uploadQueue.release(runtimeKey);
         taskRuntimes.delete(runtimeKey);
       }
     }
@@ -297,6 +313,7 @@ function registerIpc(): void {
       projectDir: outputDir,
       outputDir,
       combinationAlgorithmVersion: CURRENT_COMBINATION_ALGORITHM_VERSION,
+      qualityCheck: true,
       workflowTitle: path.basename(outputDir),
       slots: [],
       bgmAssets: [],
@@ -343,7 +360,8 @@ function registerIpc(): void {
       config.maxCombinations ?? 100,
       config.outputNamePattern,
       config.bgmTracks,
-      config.combinationAlgorithmVersion
+      config.combinationAlgorithmVersion,
+      config
     );
   });
 
@@ -356,6 +374,7 @@ function registerIpc(): void {
     if (isActiveMixSnapshot(runtime.remoteMixClient.getSnapshot())) {
       throw new Error("当前标签正在服务器混剪，请完成或停止后再切换到本地混剪。");
     }
+    runtime.cloudRun = undefined;
     runtime.currentConfig = config;
     const monitorStart = getCurrentWorkflowUploader().then((uploader) => runtime.monitorClient.start(taskId, config, "local", uploader));
     const snapshot = await runtime.jobManager.start(config);
@@ -371,6 +390,7 @@ function registerIpc(): void {
     if (isActiveMixSnapshot(runtime.jobManager.getSnapshot())) {
       throw new Error("当前标签正在本地混剪，请完成或停止后再切换到服务器混剪。");
     }
+    runtime.cloudRun = undefined;
     runtime.currentConfig = config;
     await runtime.monitorClient.start(taskId, config, "server", await getCurrentWorkflowUploader());
     try {
@@ -409,6 +429,7 @@ function registerIpc(): void {
     if (isActiveMixSnapshot(runtime.jobManager.getSnapshot()) || isActiveMixSnapshot(runtime.remoteMixClient.getSnapshot())) {
       throw new Error("任务仍在运行，不能关闭任务标签");
     }
+    uploadQueue.release(runtimeKey);
     taskRuntimes.delete(runtimeKey);
   });
 
@@ -451,11 +472,21 @@ function registerIpc(): void {
   ipcMain.handle("cloud:publish-profiles", async () => cloudPublishProfileStore.list());
   ipcMain.handle("cloud:save-publish-profile", async (_event, profile: CloudPublishProfileInput) => cloudPublishProfileStore.save(profile));
   ipcMain.handle("cloud:delete-publish-profile", async (_event, profileId: string) => cloudPublishProfileStore.delete(profileId));
-  ipcMain.handle("cloud:test-connection", async () => cloudClient.testConnection());
+  ipcMain.handle("cloud:test-connection", async () => {
+    try {
+      return await cloudClient.testConnection();
+    } finally {
+      broadcastCloudSettings(await cloudClient.getSettingsView());
+    }
+  });
   ipcMain.handle("cloud:capture-upload-token", async (event, loginUrl?: string) => {
-    const next = await captureCloudUploadToken(loginUrl, getEventWindow(event));
-    broadcastCloudSettings(next);
-    return next;
+    await captureCloudUploadToken(loginUrl, getEventWindow(event));
+    try {
+      await cloudClient.checkUploadConnection();
+      return await cloudClient.getSettingsView();
+    } finally {
+      broadcastCloudSettings(await cloudClient.getSettingsView());
+    }
   });
   ipcMain.handle("cloud:verify-phone", async (_event, phone: string) => {
     const next = await cloudClient.verifyPhone(phone);
@@ -471,28 +502,71 @@ function registerIpc(): void {
     return cloudClient.getRawUrl(videoId, isInner);
   });
   ipcMain.handle("cloud:get-upload-ledger", async (_event, outputDir: string, localPaths: string[]) => {
-    return cloudUploadLedgerStore.load(outputDir, localPaths);
+    const account = (await cloudClient.getSettingsView()).accountKey;
+    if (!account) return [];
+    const records = await uploadLedger(account).load(outputDir, localPaths);
+    const found = new Set(records.map(entry => entry.localPath));
+    const missing = localPaths.filter(file => !found.has(file));
+    if (!missing.length) return records;
+    const legacy = await legacyLedger.load(outputDir, missing);
+    return [...records, ...legacy.map(entry => ({ ...entry, legacy: true }))];
   });
-  ipcMain.handle("cloud:import-videos", async (event, taskId: string, outputDir: string, videos: CloudImportVideo[]) => {
+  ipcMain.handle("cloud:queue-list", async (event, taskId: string) =>
+    uploadQueue.list((await cloudClient.getSettingsView()).accountKey, getRuntimeKey(event.sender, taskId)));
+  ipcMain.handle("cloud:queue-save", async (event, taskId: string, account: string, draft: CloudUploadTaskInput) => {
+    if (!account || account !== (await cloudClient.getSettingsView()).accountKey) throw new Error("请切回原云管家账号");
+    getTaskRuntime(event, taskId);
+    const owner = getRuntimeKey(event.sender, taskId);
+    const saved = await uploadQueue.save(account, owner, draft);
+    if (event.sender.isDestroyed() || !taskRuntimes.has(owner)) uploadQueue.release(owner);
+    return saved;
+  });
+  ipcMain.handle("cloud:queue-restore", async (event, taskId: string, id: string) => {
+    getTaskRuntime(event, taskId);
+    const owner = getRuntimeKey(event.sender, taskId);
+    const restored = await uploadQueue.restore((await cloudClient.getSettingsView()).accountKey, id, owner);
+    if (event.sender.isDestroyed() || !taskRuntimes.has(owner)) uploadQueue.release(owner);
+    return restored;
+  });
+  ipcMain.handle("cloud:queue-remove", async (event, taskId: string, id: string) =>
+    uploadQueue.remove((await cloudClient.getSettingsView()).accountKey, id, getRuntimeKey(event.sender, taskId)));
+  ipcMain.handle("cloud:queue-release", (event, taskId: string) =>
+    uploadQueue.release(getRuntimeKey(event.sender, taskId)));
+  ipcMain.handle("cloud:report-wait", async (event, taskId: string, message: string) => {
+    const runtime = taskRuntimes.get(getRuntimeKey(event.sender, taskId));
+    if (!runtime?.monitorClient.id || !message?.trim()) return;
+    await runtime.monitorClient.update({
+      stage: "cloud_upload", status: "active", succeededVideos: 0,
+      progress: { message: message.slice(0, 160), current: 0, percent: 0, unit: "videos" }
+    });
+  });
+  ipcMain.handle("cloud:import-videos", async (event, taskId: string, outputDir: string, videos: CloudImportVideo[], run: CloudPublishRun) => {
     const runtime = getTaskRuntime(event, taskId);
-    await ensureCloudWorkflow(runtime, taskId, videos.map((video) => video.videoName));
+    const monitor = await ensureCloudWorkflow(runtime, taskId, run);
+    const cloudUploadLedgerStore = uploadLedger(run.accountKey);
     await runtime.monitorClient.update({
       stage: "cloud_processing",
       status: "active",
-      totalVideos: videos.length,
-      progress: { current: 0, total: videos.length, percent: 0, unit: "videos", message: "正在提交云管家处理" }
+      totalVideos: run.total,
+      progress: { current: 0, total: run.total, percent: 0, unit: "videos", message: "正在提交云管家处理" }
     });
     try {
-      const importJob = await cloudClient.importVideos(videos);
-      await cloudUploadLedgerStore.recordImportSubmission(outputDir, videos, importJob).catch(() => undefined);
-      startCloudResultMonitor(event.sender, taskId, runtime, videos.map((video) => video.videoName), importJob);
+      await uploadQueue.beforeBatch(run.accountKey, run.queueId, getRuntimeKey(event.sender, taskId), videos, run.confirmedRetry);
+      await uploadQueue.pending(run.accountKey, run.queueId, videos);
+      await cloudUploadLedgerStore.recordPendingImport(outputDir, videos);
+      const importJob = await cloudClient.importVideos(videos, run.accountKey);
+      await uploadQueue.receipt(run.accountKey, run.queueId, videos, importJob);
+      await cloudUploadLedgerStore.recordImportSubmission(outputDir, videos, importJob).catch(() => {
+        importJob.ledgerWarning = "上传记录保存失败，重新打开前请核对云管家入库情况。";
+      });
+      startCloudResultMonitor(event.sender, taskId, runtime, monitor, run, videos.map((video) => video.videoName), importJob);
       return importJob;
     } catch (error) {
       await reportCloudFailure(event.sender, taskId, runtime, error);
       throw error;
     }
   });
-  ipcMain.handle("cloud:upload-local-videos", async (event, taskId: string, outputDir: string, videos: CloudLocalUploadVideo[]) => {
+  ipcMain.handle("cloud:upload-local-videos", async (event, taskId: string, outputDir: string, videos: CloudLocalUploadVideo[], run: CloudPublishRun) => {
     const runtime = getTaskRuntime(event, taskId);
     const runtimeKey = getRuntimeKey(event.sender, taskId);
     if (cloudUploadPauseGates.has(runtimeKey)) {
@@ -502,8 +576,14 @@ function registerIpc(): void {
     cloudUploadPauseGates.set(runtimeKey, pauseGate);
     const videoNames = videos.map((video) => video.videoName);
     const videoStates: WorkflowVideoResult[] = videoNames.map((videoName) => ({ videoName, status: "pending" }));
+    let ledgerWarning: string | undefined;
+    const warnAboutLedger = () => {
+      ledgerWarning = "上传记录保存失败，重新打开前请核对云管家入库情况。";
+    };
     try {
-      await ensureCloudWorkflow(runtime, taskId, videoNames);
+      const monitor = await ensureCloudWorkflow(runtime, taskId, run);
+      const cloudUploadLedgerStore = uploadLedger(run.accountKey);
+      await uploadQueue.beforeBatch(run.accountKey, run.queueId, runtimeKey, videos, run.confirmedRetry);
       const result = await cloudClient.uploadLocalVideos(videos, (progress) => {
         const currentVideo = videoStates[progress.index];
         if (currentVideo && progress.phase !== "paused" && progress.phase !== "resumed") {
@@ -525,6 +605,7 @@ function registerIpc(): void {
         const completed = ["uploaded", "failed"].includes(progress.phase) ? progress.index + 1 : progress.index;
         const update: CloudUploadProgress = {
           taskId,
+          queueId: run.queueId,
           stage: progress.phase === "submitting" ? "processing" : progress.phase === "paused" ? "paused" : "uploading",
           current: completed,
           total: progress.total,
@@ -541,31 +622,48 @@ function registerIpc(): void {
         void runtime.monitorClient.update({
           stage: progress.phase === "submitting" ? "cloud_processing" : "cloud_upload",
           status: "active",
-          totalVideos: progress.total,
+          totalVideos: run.total,
           progress: progress.bytesTotal
             ? { current: progress.bytesUploaded ?? 0, total: progress.bytesTotal, unit: "bytes", message: update.message }
             : { current: completed, total: progress.total, unit: "videos", message: update.message },
-          videos: structuredClone(videoStates)
+          videos: update.videos
         }, progress.phase === "uploading");
       }, {
+        accountKey: run.accountKey,
         isPauseRequested: () => pauseGate.isPauseRequested(),
         waitUntilResumed: () => pauseGate.waitUntilResumed(),
+        isStopped: () => event.sender.isDestroyed(),
+        beforeSubmit: async (payload) => {
+          await uploadQueue.beforeBatch(run.accountKey, run.queueId, runtimeKey, payload);
+          await uploadQueue.pending(run.accountKey, run.queueId, payload);
+          await cloudUploadLedgerStore.recordPendingImport(outputDir, payload);
+        },
         onUploaded: async (video, uploaded) => {
-          await cloudUploadLedgerStore.recordLocalUpload(outputDir, [video], { uploaded: [uploaded] }).catch(() => undefined);
+          await uploadQueue.uploaded(run.accountKey, run.queueId, video.localPath, uploaded.url);
+          await cloudUploadLedgerStore.recordLocalUpload(outputDir, [video], { uploaded: [uploaded] }).catch(warnAboutLedger);
         }
       });
-      await cloudUploadLedgerStore.recordLocalUpload(outputDir, videos, result).catch(() => undefined);
+      if (result.requiresUploadAuthorization) broadcastCloudSettings(await cloudClient.getSettingsView());
       if (result.importJob) {
-        startCloudResultMonitor(event.sender, taskId, runtime, result.uploaded.map((video) => video.videoName), result.importJob);
+        await uploadQueue.receipt(run.accountKey, run.queueId, result.uploaded, result.importJob);
+      }
+      await uploadQueue.recordSkipped(run.accountKey, run.queueId, result.skipped);
+      await cloudUploadLedgerStore.recordLocalUpload(outputDir, videos, result).catch(warnAboutLedger);
+      if (ledgerWarning) result.ledgerWarning = ledgerWarning;
+      if (result.importJob) {
+        startCloudResultMonitor(event.sender, taskId, runtime, monitor, run,
+          result.uploaded.map((video) => video.videoName), result.importJob,
+          result.skipped?.map((item) => ({ videoName: item.videoName, status: "failed", message: "文件未上传" })));
       } else {
+        runtime.cloudRun = undefined;
         const message = result.submissionError ?? "成片已上传，但未能提交云管家导入";
         await runtime.monitorClient.update({
           stage: "attention",
           status: "attention",
           error: message,
           progress: { current: result.uploaded.length, total: videos.length, unit: "videos", message },
-          totalVideos: videos.length,
-          succeededVideos: result.uploaded.length,
+          totalVideos: run.total,
+          succeededVideos: 0,
           failedVideos: result.skipped?.length ?? 0,
           videos: structuredClone(videoStates)
         });
@@ -589,8 +687,15 @@ function registerIpc(): void {
     const gate = cloudUploadPauseGates.get(getRuntimeKey(event.sender, taskId));
     return gate?.resume() ?? "idle";
   });
-  ipcMain.handle("cloud:query-import-result", async (_event, requestId: string, pageNo = 1, pageSize = 20) => {
-    return cloudClient.queryImportResult(requestId, pageNo, pageSize);
+  ipcMain.handle("cloud:query-import-result", async (_event, requestId: string, pageNo = 1, pageSize = 20, queueId?: string) => {
+    const account = (await cloudClient.getSettingsView()).accountKey;
+    const page = await cloudClient.queryImportResult(requestId, pageNo, pageSize, account);
+    if (queueId) {
+      await uploadQueue.settle(account, queueId, requestId, page.list.map(row => ({
+        videoName: row.videoName, message: row.msg, status: row.status === 10 ? "success" : row.status === 20 ? "failed" : "processing"
+      })));
+    }
+    return page;
   });
 }
 
@@ -606,16 +711,24 @@ function hasActiveDesktopWork(): boolean {
   return false;
 }
 
-async function ensureCloudWorkflow(runtime: TaskRuntime, taskId: string, videoNames: string[]): Promise<void> {
+async function ensureCloudWorkflow(runtime: TaskRuntime, taskId: string, run: CloudPublishRun): Promise<CloudRunMonitor> {
+  const settings = await cloudClient.getSettingsView();
+  if (!run.accountKey || run.accountKey !== settings.accountKey) {
+    throw new Error("云管家账号已变更，请核对后继续发布。");
+  }
+  if (runtime.cloudRun?.id === run.id) return runtime.cloudRun;
+  const monitor = new CloudRunMonitor(run.id, run.total, run.held);
+  runtime.cloudRun = monitor;
   const uploader = await getCurrentWorkflowUploader();
   if (!runtime.monitorClient.id) {
     const displayName = runtime.currentConfig
       ? path.basename(runtime.currentConfig.outputDir) || "云管家发布任务"
       : `云管家上传 ${new Date().toLocaleString("zh-CN", { hour12: false })}`;
-    await runtime.monitorClient.startCloudOnly(taskId, displayName, videoNames.length, uploader);
-    return;
+    await runtime.monitorClient.startCloudOnly(taskId, displayName, run.total, uploader);
+  } else {
+    await runtime.monitorClient.update({ ...uploader, succeededVideos: 0, failedVideos: 0, error: "", cloudRequestId: "" });
   }
-  await runtime.monitorClient.update(uploader);
+  return monitor;
 }
 
 async function getCurrentWorkflowUploader(): Promise<{ uploaderName?: string; uploaderLogin?: string }> {
@@ -630,22 +743,47 @@ function startCloudResultMonitor(
   webContents: WebContents,
   taskId: string,
   runtime: TaskRuntime,
+  monitor: CloudRunMonitor,
+  run: CloudPublishRun,
   videoNames: string[],
-  importJob: CloudImportJob
+  importJob: CloudImportJob,
+  skipped?: WorkflowVideoResult[]
 ): void {
+  monitor.register(importJob, videoNames, skipped);
   void runtime.monitorClient.update({
     stage: "cloud_processing",
     status: "active",
     cloudRequestId: importJob.requestId,
-    totalVideos: videoNames.length,
-    progress: { current: 0, total: videoNames.length, percent: 0, unit: "videos", message: "云管家正在处理成片" }
+    totalVideos: monitor.total,
+    progress: { current: 0, total: monitor.total, percent: 0, unit: "videos", message: "云管家正在处理成片" }
   });
   void monitorCloudImport({
     requestId: importJob.requestId,
     videoNames,
     importJob,
-    query: (requestId, pageNo, pageSize) => cloudClient.queryImportResult(requestId, pageNo, pageSize),
-    onUpdate: async (update) => {
+    query: async (requestId, pageNo, pageSize) => {
+      return cloudClient.queryImportResult(requestId, pageNo, pageSize, run.accountKey);
+    },
+    onUpdate: async (batch) => {
+      const settledRows = batch.succeeded || batch.failed
+        ? await uploadQueue.settle(run.accountKey, run.queueId, importJob.requestId, batch.videos).catch(() => [])
+        : [];
+      if (!webContents.isDestroyed()) {
+        webContents.send("cloud:progress", {
+          taskId,
+          queueId: run.queueId,
+          settledRows,
+          requestId: importJob.requestId,
+          stage: batch.status === "processing" ? "processing" : batch.status === "attention" ? "attention" : batch.status === "failed" ? "failed" : "completed",
+          current: batch.succeeded + batch.failed,
+          total: videoNames.length,
+          message: batch.message,
+          videos: batch.videos
+        } satisfies CloudUploadProgress);
+      }
+      if (runtime.cloudRun !== monitor) return;
+      const update = monitor.record(importJob.requestId, batch);
+      if (!update) return;
       const terminal = update.status !== "processing";
       const workflowStatus = update.status === "processing" ? "active" : update.status;
       const workflowStage = update.status === "processing"
@@ -661,32 +799,26 @@ function startCloudResultMonitor(
         cloudRequestId: importJob.requestId,
         progress: {
           current: update.succeeded + update.failed,
-          total: videoNames.length,
-          percent: terminal ? 100 : undefined,
+          total: monitor.total,
+          percent: terminal && update.status !== "attention" ? 100 : undefined,
           unit: "videos",
           message: update.message
         },
-        totalVideos: videoNames.length,
+        totalVideos: monitor.total,
         succeededVideos: update.succeeded,
         failedVideos: update.failed,
         error: ["failed", "attention"].includes(update.status) ? update.message : undefined,
         finishedAt: terminal ? new Date().toISOString() : undefined,
-        videos: update.videos
+        videos: update.videos.slice(0, 50)
       });
-      if (!webContents.isDestroyed()) {
-        webContents.send("cloud:progress", {
-          taskId,
-          requestId: importJob.requestId,
-          stage: update.status === "processing" ? "processing" : update.status === "attention" ? "attention" : update.status === "failed" ? "failed" : "completed",
-          current: update.succeeded + update.failed,
-          total: videoNames.length,
-          message: update.message,
-          videos: update.videos
-        } satisfies CloudUploadProgress);
+      if (terminal && runtime.cloudRun === monitor) {
+        runtime.cloudRun = undefined;
+        runtime.monitorClient.reset();
       }
-      if (terminal) runtime.monitorClient.reset();
     }
-  }).catch((error) => reportCloudFailure(webContents, taskId, runtime, error));
+  }).catch((error) => {
+    if (runtime.cloudRun === monitor) return reportCloudFailure(webContents, taskId, runtime, error);
+  });
 }
 
 async function reportCloudFailure(
@@ -696,6 +828,7 @@ async function reportCloudFailure(
   error: unknown,
   videos?: WorkflowVideoResult[]
 ): Promise<void> {
+  runtime.cloudRun = undefined;
   const message = error instanceof Error ? error.message : String(error);
   await runtime.monitorClient.update({
     stage: "failed",

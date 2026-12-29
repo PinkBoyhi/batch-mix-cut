@@ -7,6 +7,7 @@ import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { scanProject } from "../services/projectScanner.js";
 import { JobManager } from "../services/jobManager.js";
+import { CURRENT_COMBINATION_ALGORITHM_VERSION } from "../services/combinator.js";
 import { YunguanjiaClient } from "../services/yunguanjiaClient.js";
 import { resolveWorkflowTitle } from "../services/workflowTitle.js";
 import { DASHBOARD_CSS, DASHBOARD_HTML, DASHBOARD_JS } from "./dashboardPage.js";
@@ -53,7 +54,7 @@ const pausedJobRetentionHours = readNonNegativeNumber(process.env.MIX_SERVER_PAU
 const projectCleanupIntervalMs = 60 * 60 * 1000;
 const accessToken = process.env.MIX_SERVER_TOKEN || randomBytes(24).toString("hex");
 const audioPipelineVersion = 11;
-const combinationPipelineVersion = 4;
+const combinationPipelineVersion = CURRENT_COMBINATION_ALGORITHM_VERSION;
 const videoPipelineVersion = 3;
 const jobRecoveryVersion = 3;
 const jobs = new Map<string, ServerJob>();
@@ -486,7 +487,7 @@ async function handleRequest(request: IncomingMessage, response: ServerResponse)
 async function startJob(config: MixProjectConfig, requestedWorkflowId?: string): Promise<ServerJob> {
   await assertStorageCapacity();
   // Clients before 0.1.61 previewed and submitted the strict v3 ordering.
-  // Keep that ordering for them; current clients explicitly request v4.
+  // Keep that ordering for them; newer clients explicitly request their version.
   config = prepareServerJobConfig(config);
   const id = `srv_${Date.now()}_${randomUUID().slice(0, 8)}`;
   const existingWorkflow = requestedWorkflowId ? workflowStore.get(requestedWorkflowId) : undefined;

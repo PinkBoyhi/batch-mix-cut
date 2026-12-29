@@ -10,6 +10,7 @@ import type {
 import { assertOutputAvailable } from "./outputFiles.js";
 import { createCombinations } from "./combinator.js";
 import { exportVideo, type ExportHandle } from "./ffmpeg.js";
+import { inspectOutput } from "./outputQuality.js";
 import { generateJianyingDraft } from "./jianyingDraft.js";
 
 export interface JobStartOptions {
@@ -22,6 +23,7 @@ export class JobManager extends EventEmitter {
   private combinations: MixCombination[] = [];
   private failedCombinationIds = new Set<string>();
   private currentExport?: ExportHandle;
+  private recoveryScan?: AbortController;
   private stopped = false;
   private stopMessage = "任务已停止";
   private paused = false;
@@ -45,7 +47,8 @@ export class JobManager extends EventEmitter {
       config.maxCombinations ?? 100,
       config.outputNamePattern,
       config.bgmTracks,
-      config.combinationAlgorithmVersion
+      config.combinationAlgorithmVersion,
+      config
     );
     if (this.combinations.length === 0) throw new Error("没有可导出的组合，请检查段落素材和最大数量");
     if (options.resumeExistingOutputs) await cleanupStalePartialOutputs(config.outputDir);
@@ -66,11 +69,12 @@ export class JobManager extends EventEmitter {
       failed: 0,
       message: recoveredCount > 0 ? `服务器重启恢复：已确认 ${recoveredCount} 条成片，继续处理剩余 ${pendingCombinations.length} 条` : "任务已开始",
       failures: [],
+      qualityReviews: config.qualityCheck && config.exportMode !== "draft" ? [] : undefined,
       startedAt: new Date().toISOString()
     };
     this.emitUpdate();
 
-    void this.run(pendingCombinations);
+    void this.run(pendingCombinations, recoveredCount > 0);
     return this.getSnapshot();
   }
 
@@ -111,6 +115,7 @@ export class JobManager extends EventEmitter {
       this.snapshot.status = "stopping";
       this.snapshot.message = "正在停止任务";
       this.currentExport?.cancel();
+      this.recoveryScan?.abort();
       this.emitUpdate();
     }
     return this.getSnapshot();
@@ -133,6 +138,7 @@ export class JobManager extends EventEmitter {
       ...this.snapshot,
       status: "running",
       total: retryItems.length,
+      qualityReviews: this.snapshot.qualityReviews?.filter(review => !retryItems.some(item => item.id === review.combinationId)),
       completed: 0,
       failed: 0,
       failures: [],
@@ -146,7 +152,7 @@ export class JobManager extends EventEmitter {
     return this.getSnapshot();
   }
 
-  private async run(items: MixCombination[]): Promise<void> {
+  private async run(items: MixCombination[], recovering = false): Promise<void> {
     const config = this.config;
     if (!config) {
       return;
@@ -154,6 +160,20 @@ export class JobManager extends EventEmitter {
 
     try {
       await fs.mkdir(config.outputDir, { recursive: true });
+      if (recovering && this.snapshot.qualityReviews) {
+        const pending = new Set(items.map(item => item.id));
+        this.recoveryScan = new AbortController();
+        for (const combination of this.combinations) {
+          if (this.stopped) break;
+          if (pending.has(combination.id)) continue;
+          await this.waitWhilePaused();
+          if (this.stopped) break;
+          const { issues } = await inspectOutput(combination.targetVideoPath, this.recoveryScan.signal)
+            .catch(() => ({ issues: ["恢复后质检未完成"] }));
+          if (issues.length) this.snapshot.qualityReviews.push({ combinationId: combination.id, issues });
+        }
+        this.recoveryScan = undefined;
+      }
       // Reject the whole batch before encoding if an output already exists.
       for (const combination of items) {
         if (this.stopped) break;
@@ -172,7 +192,9 @@ export class JobManager extends EventEmitter {
 
         try {
           if (config.exportMode === "video" || config.exportMode === "both") {
-            this.currentExport = exportVideo(config, combination);
+            this.currentExport = exportVideo(config, combination, (issues) => {
+              this.snapshot.qualityReviews?.push({ combinationId: combination.id, issues });
+            });
             await this.currentExport.promise;
             this.currentExport = undefined;
           }

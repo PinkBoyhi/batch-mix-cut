@@ -10,6 +10,7 @@ import type { AssetInfo, MixCombination, MixCombinationBgmTrack, MixProjectConfi
 import { describeMissingBinary, getFfmpegPath } from "./ffmpegBinaries.js";
 import { probeAsset } from "./mediaProbe.js";
 import { assertOutputAvailable, publishOutput } from "./outputFiles.js";
+import { inspectOutput } from "./outputQuality.js";
 
 export interface ExportHandle {
   promise: Promise<void>;
@@ -31,7 +32,7 @@ const MAX_GAIN_DB = 60;
 const SILENCE_PEAK_DB = -85;
 const ffmpegThreadLimit = readPositiveInteger(process.env.MIX_FFMPEG_THREADS);
 
-export function exportVideo(config: MixProjectConfig, combination: MixCombination): ExportHandle {
+export function exportVideo(config: MixProjectConfig, combination: MixCombination, onReview?: (issues: string[]) => void): ExportHandle {
   const controller = new AbortController();
   const signal = controller.signal;
   const temporaryPath = `${combination.targetVideoPath}.${crypto.randomUUID()}.partial`;
@@ -208,13 +209,16 @@ export function exportVideo(config: MixProjectConfig, combination: MixCombinatio
 
     signal.throwIfAborted();
     // User volume is the final gain. Never amplify the already mixed output.
-    const outputVolume = await measureStableOutputVolume(temporaryPath, signal);
+    const inspection = config.qualityCheck ? await inspectOutput(temporaryPath, signal) : undefined;
+    const outputVolume = inspection && !isProbablySilent(inspection)
+      ? inspection : await measureStableOutputVolume(temporaryPath, signal);
     const outputMetadata = await probeAsset({
       id: combination.id, path: temporaryPath, name: path.basename(combination.targetVideoPath), kind: "video"
     }, signal);
     assertOutputMediaIntegrity(outputMetadata, outputVolume, config, videoAssets, bgmTracks);
     signal.throwIfAborted();
     await publishOutput(temporaryPath, combination.targetVideoPath);
+    if (inspection?.issues.length) onReview?.(inspection.issues);
   })().catch((error) => {
     if (signal.aborted) throw new Error("任务已停止");
     throw error;

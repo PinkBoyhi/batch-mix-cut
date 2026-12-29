@@ -11,6 +11,51 @@ afterEach(async () => {
 });
 
 describe("CloudUploadLedgerStore", () => {
+  it("同一目录按账号隔离，不自动继承无账号标记的旧版记录", async () => {
+    const { outputDir, videoPath } = await createVideo();
+    const videos = [{ ...localVideo(videoPath), url: "https://example.invalid/one" }];
+    await new CloudUploadLedgerStore().recordPendingImport(outputDir, videos);
+    await new CloudUploadLedgerStore("editor").recordImportSubmission(outputDir, videos, { requestId: "editor-only", errorList: [] });
+    expect(await new CloudUploadLedgerStore("other").load(outputDir, [videoPath])).toEqual([]);
+    expect(await new CloudUploadLedgerStore("editor").load(outputDir, [videoPath])).toMatchObject([{requestId: "editor-only"}]);
+    expect(await new CloudUploadLedgerStore().load(outputDir, [videoPath])).toMatchObject([{submissionUnconfirmed: true}]);
+  });
+
+  it("requires reconciliation when the app closed between submission and its receipt", async () => {
+    const { outputDir, videoPath } = await createVideo();
+    const videos = [{ ...localVideo(videoPath), url: "https://example.invalid/one" }];
+    await new CloudUploadLedgerStore().recordPendingImport(outputDir, videos);
+    const restarted = new CloudUploadLedgerStore();
+    expect(await restarted.load(outputDir, [videoPath])).toMatchObject([{
+      submitted: false, submissionUnconfirmed: true, url: videos[0].url
+    }]);
+    await restarted.recordImportSubmission(outputDir, videos, { requestId: "receipt", errorList: [] });
+    expect(await restarted.load(outputDir, [videoPath])).toMatchObject([{
+      submitted: true, submissionUnconfirmed: false, requestId: "receipt"
+    }]);
+  });
+
+  it("serializes simultaneous task updates and never assigns an old URL to a failed replacement", async () => {
+    const { outputDir, videoPath } = await createVideo();
+    const otherPath = path.join(outputDir, "videos", "成品_002.mp4");
+    await fs.writeFile(otherPath, "other");
+    const store = new CloudUploadLedgerStore();
+    await Promise.all([videoPath, otherPath].map((localPath, i) =>
+      store.recordLocalUpload(outputDir, [localVideo(localPath)], {
+        uploaded: [{ localPath, videoName: String(i), url: "https://example.invalid/" + i }],
+        importJob: { requestId: "request-" + i, errorList: [] }
+      })
+    ));
+    expect(await store.load(outputDir, [videoPath, otherPath])).toHaveLength(2);
+    await fs.writeFile(videoPath, "replacement");
+    await store.recordLocalUpload(outputDir, [localVideo(videoPath)], {
+      uploaded: [], skipped: [{ localPath: videoPath, videoName: "0", reason: "断开" }]
+    });
+    const [failed, retained] = await store.load(outputDir, [videoPath, otherPath]);
+    expect(failed).toMatchObject({ submitted: false, url: undefined, requestId: undefined, error: "断开" });
+    expect(retained).toMatchObject({ submitted: true, requestId: "request-1" });
+  });
+
   it("restores a submitted local upload after the app restarts", async () => {
     const { outputDir, videoPath } = await createVideo();
     const store = new CloudUploadLedgerStore();

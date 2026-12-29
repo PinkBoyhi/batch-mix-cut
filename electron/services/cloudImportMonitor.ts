@@ -4,6 +4,7 @@ import type {
   CloudPage,
   WorkflowVideoResult
 } from "../../src/shared/types.js";
+import { findRejectedCloudLabelIds } from "../../src/shared/cloudLabels.js";
 
 export interface CloudImportMonitorUpdate {
   status: "processing" | "success" | "partial" | "failed" | "attention";
@@ -11,6 +12,40 @@ export interface CloudImportMonitorUpdate {
   succeeded: number;
   failed: number;
   videos: WorkflowVideoResult[];
+}
+
+// A single publish action may submit many 50-item requests. Only the entire
+// action can finish the workflow or trigger a completion notification.
+export class CloudRunMonitor {
+  private readonly batches = new Map<string, CloudImportMonitorUpdate>();
+  private readonly skipped: WorkflowVideoResult[] = [];
+  private stoppedForLabels = false;
+
+  constructor(readonly id: string, readonly total: number, private readonly held = 0) {}
+
+  register(job: CloudImportJob, names: string[], skipped: WorkflowVideoResult[] = []): void {
+    this.batches.set(job.requestId, summarizeResults(names, [], rejectedVideos(names, job)));
+    this.skipped.push(...skipped);
+    this.stoppedForLabels ||= findRejectedCloudLabelIds(job.errorList).length > 0;
+  }
+
+  record(requestId: string, update: CloudImportMonitorUpdate): CloudImportMonitorUpdate | undefined {
+    this.batches.set(requestId, update);
+    const parts = [...this.batches.values()];
+    const videos = [...this.skipped, ...parts.flatMap((part) => part.videos)];
+    if (!this.stoppedForLabels && videos.length + this.held < this.total) return undefined;
+    const succeeded = parts.reduce((count, part) => count + part.succeeded, 0);
+    const failed = this.skipped.length + parts.reduce((count, part) => count + part.failed, 0);
+    const status = this.stoppedForLabels || parts.some((part) => part.status === "attention") ? "attention"
+      : parts.some((part) => part.status === "processing") ? "processing"
+      : this.held ? "attention"
+      : failed === 0 ? "success" : succeeded ? "partial" : "failed";
+    const message = this.stoppedForLabels
+      ? "云管家拒绝标签，已停止后续批次，请核对标签和已提交记录"
+      : `云管家共 ${this.total} 条，入库成功 ${succeeded}，失败 ${failed}，待确认 ${this.total - succeeded - failed - this.held}` +
+        (this.held ? `，暂缓 ${this.held} 条，请复核` : status === "attention" ? "，请查询结果" : "");
+    return { status, succeeded, failed, message, videos };
+  }
 }
 
 export interface CloudImportMonitorOptions {
@@ -30,6 +65,7 @@ export async function monitorCloudImport(options: CloudImportMonitorOptions): Pr
   const sleep = options.sleep ?? delay;
   const startedAt = Date.now();
   const initialFailures = rejectedVideos(options.videoNames, options.importJob);
+  let last = summarizeResults(options.videoNames, [], initialFailures);
   let consecutiveErrors = 0;
 
   while (Date.now() - startedAt < timeoutMs) {
@@ -37,27 +73,23 @@ export async function monitorCloudImport(options: CloudImportMonitorOptions): Pr
       const page = await options.query(options.requestId, 1, 50);
       consecutiveErrors = 0;
       const update = summarizeResults(options.videoNames, page.list, initialFailures);
+      last = update;
       await options.onUpdate(update);
       if (update.status !== "processing") return update;
     } catch (error) {
       consecutiveErrors += 1;
       await options.onUpdate({
-        status: "processing",
+        ...last, status: "processing",
         message: `云管家结果查询暂时失败，正在重试（${consecutiveErrors}）：${toMessage(error)}`,
-        succeeded: 0,
-        failed: initialFailures.size,
-        videos: pendingVideos(options.videoNames, initialFailures)
       });
     }
     await sleep(intervalMs);
   }
 
   const timeout: CloudImportMonitorUpdate = {
+    ...last,
     status: "attention",
-    message: "云管家处理超过 30 分钟，请打开看板关注结果",
-    succeeded: 0,
-    failed: initialFailures.size,
-    videos: pendingVideos(options.videoNames, initialFailures)
+    message: "云管家处理超时，请查询结果"
   };
   await options.onUpdate(timeout);
   return timeout;
@@ -66,13 +98,19 @@ export async function monitorCloudImport(options: CloudImportMonitorOptions): Pr
 export function summarizeResults(
   videoNames: string[],
   results: CloudImportResult[],
-  initialFailures = new Map<string, string>()
+  initialFailures = new Map<number, string>()
 ): CloudImportMonitorUpdate {
-  const resultByName = new Map(results.map((result) => [result.videoName, result]));
-  const videos: WorkflowVideoResult[] = videoNames.map((videoName) => {
-    const rejected = initialFailures.get(videoName);
+  // Names are not unique. A single response row can only account for one submission.
+  const resultsByName = new Map<string, CloudImportResult[]>();
+  for (const result of results) {
+    const group = resultsByName.get(result.videoName);
+    if (group) group.push(result);
+    else resultsByName.set(result.videoName, [result]);
+  }
+  const videos: WorkflowVideoResult[] = videoNames.map((videoName, index) => {
+    const rejected = initialFailures.get(index);
     if (rejected) return { videoName, status: "failed", message: rejected };
-    const result = resultByName.get(videoName);
+    const result = resultsByName.get(videoName)?.shift();
     if (!result) return { videoName, status: "processing", message: "等待云管家返回结果" };
     if (result.status === 10) return { videoName, status: "success", message: result.msg, videoId: result.videoId };
     if (result.status === 20) return { videoName, status: "failed", message: result.msg || "云管家处理失败", videoId: result.videoId };
@@ -94,21 +132,17 @@ export function summarizeResults(
   };
 }
 
-function rejectedVideos(videoNames: string[], importJob: CloudImportJob): Map<string, string> {
-  const failures = new Map<string, string>();
+function rejectedVideos(videoNames: string[], importJob: CloudImportJob): Map<number, string> {
+  const failures = new Map<number, string>();
   for (const error of importJob.errorList) {
-    const name = error.videoName || videoNames[error.index];
-    if (!name) continue;
+    const index = error.videoName && videoNames[error.index] !== error.videoName
+      ? videoNames.findIndex((name, i) => name === error.videoName && !failures.has(i))
+      : error.index;
+    if (!videoNames[index]) continue;
     const message = error.errors?.map((item) => item.message).filter(Boolean).join("、") || "提交导入时被云管家拒绝";
-    failures.set(name, message);
+    failures.set(index, message);
   }
   return failures;
-}
-
-function pendingVideos(videoNames: string[], failures: Map<string, string>): WorkflowVideoResult[] {
-  return videoNames.map((videoName) => failures.has(videoName)
-    ? { videoName, status: "failed", message: failures.get(videoName) }
-    : { videoName, status: "processing", message: "等待云管家返回结果" });
 }
 
 function toMessage(error: unknown): string {

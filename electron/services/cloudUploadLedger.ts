@@ -30,7 +30,28 @@ interface StoredLedger {
 }
 
 export class CloudUploadLedgerStore {
+  private readonly pending = new Map<string, Promise<void>>();
+  private readonly filename: string;
+
+  constructor(account?: string) {
+    this.filename = account
+      ? ".yibo-cloud-upload-state." + createHash("sha256").update(account).digest("hex") + ".json"
+      : LEDGER_FILE;
+  }
+
+  private async enqueue(outputDir: string, operation: () => Promise<void>): Promise<void> {
+    const key = this.ledgerPath(outputDir);
+    const next = (this.pending.get(key) ?? Promise.resolve()).then(operation, operation);
+    this.pending.set(key, next);
+    try {
+      await next;
+    } finally {
+      if (this.pending.get(key) === next) this.pending.delete(key);
+    }
+  }
+
   async load(outputDir: string, localPaths: string[]): Promise<CloudUploadLedgerEntry[]> {
+    await this.pending.get(this.ledgerPath(outputDir));
     const ledger = await this.read(outputDir);
     const byPath = new Map(ledger.entries.map((entry) => [entry.localPath, entry]));
     const entries: CloudUploadLedgerEntry[] = [];
@@ -44,6 +65,10 @@ export class CloudUploadLedgerStore {
   }
 
   async recordLocalUpload(outputDir: string, videos: CloudLocalUploadVideo[], result: CloudLocalUploadJob): Promise<void> {
+    return this.enqueue(outputDir, () => this.saveLocalUpload(outputDir, videos, result));
+  }
+
+  private async saveLocalUpload(outputDir: string, videos: CloudLocalUploadVideo[], result: CloudLocalUploadJob): Promise<void> {
     const ledger = await this.read(outputDir);
     const byPath = new Map(ledger.entries.map((entry) => [entry.localPath, entry]));
     const uploadedByPath = new Map(result.uploaded.map((entry) => [entry.localPath, entry]));
@@ -57,11 +82,12 @@ export class CloudUploadLedgerStore {
         const rejection = rejectedByPath.get(uploaded.localPath);
         byPath.set(uploaded.localPath, await this.createEntry(uploaded.localPath, {
           url: uploaded.url,
-          submitted: Boolean(result.importJob && !rejection),
+          submitted: Boolean(result.importJob?.requestId && !rejection),
+          submissionUnconfirmed: result.submissionUnconfirmed,
           error: rejection ?? result.submissionError,
           requestId: result.importJob?.requestId,
-          status: result.importJob && !rejection ? "submitted" : "uploaded"
-        }, byPath.get(uploaded.localPath)));
+          status: result.importJob?.requestId && !rejection ? "submitted" : "uploaded"
+        }));
         continue;
       }
       if (skipped) {
@@ -69,14 +95,24 @@ export class CloudUploadLedgerStore {
           submitted: false,
           error: skipped.reason,
           status: "failed"
-        }, byPath.get(skipped.localPath)));
+        }));
       }
     }
 
     await this.write(outputDir, [...byPath.values()]);
   }
 
+  // Write ahead of a non-idempotent import. A crash after sending but before
+  // receiving its request ID must not turn into another automatic submission.
+  async recordPendingImport(outputDir: string, videos: CloudImportVideo[]): Promise<void> {
+    return this.enqueue(outputDir, () => this.saveImportSubmission(outputDir, videos));
+  }
+
   async recordImportSubmission(outputDir: string, videos: CloudImportVideo[], importJob: CloudImportJob): Promise<void> {
+    return this.enqueue(outputDir, () => this.saveImportSubmission(outputDir, videos, importJob));
+  }
+
+  private async saveImportSubmission(outputDir: string, videos: CloudImportVideo[], importJob?: CloudImportJob): Promise<void> {
     const ledger = await this.read(outputDir);
     const byPath = new Map(ledger.entries.map((entry) => [entry.localPath, entry]));
     const rejectedByPath = rejectedPaths(videos, importJob);
@@ -86,11 +122,12 @@ export class CloudUploadLedgerStore {
       const rejection = rejectedByPath.get(video.localPath);
       byPath.set(video.localPath, await this.createEntry(video.localPath, {
         url: video.url,
-        submitted: !rejection,
+        submitted: Boolean(importJob?.requestId && !rejection),
+        submissionUnconfirmed: !importJob?.requestId,
         error: rejection,
-        requestId: importJob.requestId,
-        status: rejection ? "uploaded" : "submitted"
-      }, byPath.get(video.localPath)));
+        requestId: importJob?.requestId,
+        status: rejection || !importJob?.requestId ? "uploaded" : "submitted"
+      }));
     }
 
     await this.write(outputDir, [...byPath.values()]);
@@ -98,16 +135,16 @@ export class CloudUploadLedgerStore {
 
   private async createEntry(
     localPath: string,
-    update: Pick<StoredLedgerEntry, "url" | "submitted" | "error" | "requestId" | "status">,
-    previous?: StoredLedgerEntry
+    update: Pick<StoredLedgerEntry, "url" | "submitted" | "submissionUnconfirmed" | "error" | "requestId" | "status">
   ): Promise<StoredLedgerEntry> {
     const fingerprint = await readFingerprint(localPath);
     return {
       localPath,
-      url: update.url ?? previous?.url,
+      url: update.url,
       submitted: update.submitted,
+      submissionUnconfirmed: update.submissionUnconfirmed,
       error: update.error,
-      requestId: update.requestId ?? previous?.requestId,
+      requestId: update.requestId,
       size: fingerprint?.size,
       modifiedAtMs: fingerprint?.modifiedAtMs,
       contentHash: fingerprint?.contentHash,
@@ -150,7 +187,7 @@ export class CloudUploadLedgerStore {
     if (!path.isAbsolute(outputDir)) {
       throw new Error("上传任务清单需要有效的本地输出目录");
     }
-    return path.join(outputDir, LEDGER_FILE);
+    return path.join(outputDir, this.filename);
   }
 }
 
@@ -169,7 +206,7 @@ function rejectedPaths(
   return rejected;
 }
 
-async function readFingerprint(localPath: string): Promise<{ size: number; modifiedAtMs: number; contentHash: string } | undefined> {
+export async function readFingerprint(localPath: string): Promise<{ size: number; modifiedAtMs: number; contentHash: string } | undefined> {
   const stat = await fs.stat(localPath).catch(() => undefined);
   if (!stat?.isFile()) return undefined;
   const handle = await fs.open(localPath, "r").catch(() => undefined);
@@ -209,7 +246,8 @@ function toEntryView(entry: StoredLedgerEntry): CloudUploadLedgerEntry {
   return {
     localPath: entry.localPath,
     url: entry.url,
-    submitted: entry.submitted,
+    submitted: Boolean(entry.submitted && entry.requestId),
+    submissionUnconfirmed: entry.submissionUnconfirmed,
     error: entry.error,
     requestId: entry.requestId
   };

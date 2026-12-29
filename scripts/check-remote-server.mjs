@@ -28,8 +28,8 @@ if (runRemoteWorkflow || !runLocalWorkflow) {
   if (Number(health.audioPipelineVersion ?? 0) < 11) {
     throw new Error("服务器混剪引擎版本过旧，无法保证完整音轨和音画同步");
   }
-  if (Number(health.combinationPipelineVersion ?? 0) < 3) {
-    throw new Error("服务器组合引擎版本过旧，无法保证开头素材轮换");
+  if (Number(health.combinationPipelineVersion ?? 0) < 5) {
+    throw new Error("服务器组合引擎版本过旧，无法验证新版均衡组合");
   }
 
   const authorization = await requestJson(`${serverUrl}/api/auth/check`, { "x-mix-token": token });
@@ -116,7 +116,7 @@ async function runRemoteMixSmokeTest({ serverUrl, token }) {
       );
       assertCartesianCombinationCoverage(files, `服务器回传成片 ${index + 1}`);
     }
-    console.log("服务器完整混剪测试通过：3 个并发/排队任务共 24 条均匀排列组合均已混剪、回传，并确认音画时长一致、段落无卡帧、BGM 可听见");
+    console.log("服务器完整混剪测试通过：3 个并发/排队任务共 24 条已混剪、回传，音画时长和 BGM 校验通过，已标出预设的停帧。");
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
@@ -141,7 +141,7 @@ async function runLocalMixWorkflowSmokeTest() {
       fixture.expectedBgmTimestamps
     );
     assertCartesianCombinationCoverage(files, "本地成片");
-    console.log("本地完整混剪测试通过：8 个均匀排列组合、长短音轨对齐、段落无卡帧、BGM 轮换及音量均已校验");
+    console.log("本地完整混剪测试通过：8 个均匀排列组合、长短音轨对齐、停帧检出、BGM 轮换及音量均已校验");
   } finally {
     await fs.rm(tempDir, { recursive: true, force: true });
   }
@@ -161,7 +161,7 @@ async function createWorkflowFixture(rootDir, mode) {
   const bgm1 = path.join(sourcesDir, "BGM-01.m4a");
   const bgm2 = path.join(sourcesDir, "BGM-02.m4a");
   await Promise.all([
-    createTestVideo(a1, { size: "320x568", rate: 30, duration: 0.8, audioDuration: 1.2, frequency: 430, audioVolume: 6 }),
+    createTestVideo(a1, { size: "320x568", rate: 30, duration: 0.8, audioDuration: 1.5, frequency: 430, audioVolume: 6 }),
     createTestVideo(a2, { size: "568x320", rate: 24, duration: 0.7, audioDuration: 0.25, frequency: 510, audioVolume: 6 }),
     createTestVideo(b1, { size: "240x320", rate: 25, duration: 0.7, frequency: 620, audioVolume: 6 }),
     createTestVideo(b2, { size: "320x240", rate: 60, duration: 0.8, frequency: 710, audioVolume: 6 }),
@@ -172,7 +172,7 @@ async function createWorkflowFixture(rootDir, mode) {
   ]);
 
   const assets = {
-    a1: videoAsset(a1, "A-01.mp4", 320, 568, 0.8, 1.2),
+    a1: videoAsset(a1, "A-01.mp4", 320, 568, 0.8, 1.5),
     a2: videoAsset(a2, "A-02.mp4", 568, 320, 0.7, 0.25),
     b1: videoAsset(b1, "B-01.mp4", 240, 320, 0.7),
     b2: videoAsset(b2, "B-02.mp4", 320, 240, 0.8),
@@ -184,7 +184,8 @@ async function createWorkflowFixture(rootDir, mode) {
   const config = {
     projectDir: rootDir,
     outputDir,
-    combinationAlgorithmVersion: 4,
+    combinationAlgorithmVersion: 5,
+    qualityCheck: true,
     slots: [
       { name: "A", sortOrder: 0, assets: [assets.a1, assets.a2] },
       { name: "B", sortOrder: 1, assets: [assets.b1, assets.b2] },
@@ -227,8 +228,8 @@ async function createWorkflowFixture(rootDir, mode) {
     throw new Error(`组合测试失败：预期 8 条，实际 ${combinations.length} 条`);
   }
   const bgmNames = combinations.map((combination) => combination.bgmTracks?.[0]?.asset.name);
-  const expectedBgms = Array.from({ length: 8 }, (_, index) => `BGM-0${(index % 2) + 1}.m4a`);
-  if (bgmNames.join(",") !== expectedBgms.join(",")) {
+  const pairs = combinations.map((combination, index) => combination.slotAssets.A.name + "/" + bgmNames[index]);
+  if (new Set(pairs).size !== 4 || pairs.some(pair => pairs.filter(item => item === pair).length !== 2)) {
     throw new Error(`BGM 轮换测试失败：${bgmNames.join(",")}`);
   }
   const expectedDurations = new Map(
@@ -252,7 +253,9 @@ async function createWorkflowFixture(rootDir, mode) {
         Number(opening?.videoDurationSeconds ?? 0),
         Number(opening?.audioDurationSeconds ?? 0)
       );
-      return [path.basename(combination.targetVideoPath), openingDuration + 0.2];
+      return [path.basename(combination.targetVideoPath), {
+        time: openingDuration + 0.2, frequency: combination.bgmTracks[0].asset.name === "BGM-01.m4a" ? 800 : 920
+      }];
     })
   );
   return { config, expectedCount: 8, expectedDurations, expectedBgmTimestamps };
@@ -304,6 +307,11 @@ function assertCompletedSnapshot(snapshot, label, expectedCount) {
   if (snapshot.total !== expectedCount || snapshot.completed !== expectedCount || snapshot.failed !== 0) {
     throw new Error(`${label}结果不符合预期：总数 ${snapshot.total}，完成 ${snapshot.completed}，失败 ${snapshot.failed}`);
   }
+  const stalled = snapshot.qualityReviews?.filter(row => row.issues.some(issue => issue.includes("停帧")));
+  const expected = ["mix_0001", "mix_0003", "mix_0005", "mix_0007"];
+  if (snapshot.qualityReviews?.length !== expected.length || stalled.map(row => row.combinationId).sort().join() !== expected.join()) {
+    throw new Error(label + "：未准确检出长音轨补帧 " + JSON.stringify(snapshot.qualityReviews));
+  }
 }
 
 async function assertWorkflowOutputs(outputDir, expectedCount, label, expectedDurations, expectedBgmTimestamps) {
@@ -341,8 +349,8 @@ async function assertWorkflowOutputs(outputDir, expectedCount, label, expectedDu
     await assertAudibleAudioAtTimestamp(filePath, 1, label, file);
     await assertBgmToneAtTimestamp(
       filePath,
-      expectedBgmTimestamps.get(file),
-      index % 2 === 0 ? 800 : 920,
+      expectedBgmTimestamps.get(file).time,
+      expectedBgmTimestamps.get(file).frequency,
       label,
       file
     );

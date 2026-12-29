@@ -8,7 +8,7 @@ import { RemoteMixClient } from "./remoteMixClient.js";
 
 let dir: string;
 let server: http.Server;
-let mode: "upload-fail" | "upload-slow" | "running" | "download-slow";
+let mode: "upload-fail" | "upload-slow" | "running" | "download-slow" | "download-damaged";
 let jobs: number, stops: number, polls: number;
 let uploaded!: () => void;
 let uploadStarted: Promise<void>;
@@ -32,10 +32,15 @@ beforeEach(async () => {
     if (request.url === "/api/jobs") { jobs++; return json({ ok: true, jobId: "test-job", snapshot: snapshot("running") }); }
     if (request.url === "/api/jobs/test-job/stop") { stops++; return json({ ok: true, snapshot: snapshot("stopping") }); }
     if (request.url === "/api/jobs/test-job/outputs") return json({ ok: true, files: [{ name: "result_001.mp4", size: 100, url: "" }] });
+    if (mode === "download-damaged" && request.url?.includes("/outputs/")) {
+      response.writeHead(200, { "content-length": 100 });
+      response.end(Buffer.alloc(100));
+      return;
+    }
     if (request.url?.includes("/outputs/")) { response.writeHead(200, { "content-length": 100 }); response.write("prefix"); uploaded(); return; }
     if (request.url === "/api/jobs/test-job") {
       polls++;
-      return json({ ok: true, snapshot: snapshot(mode === "download-slow" ? "completed" : stops > 0 && polls > 1 ? "idle" : "stopping") });
+      return json({ ok: true, snapshot: snapshot(mode.startsWith("download-") ? "completed" : stops > 0 && polls > 1 ? "idle" : "stopping") });
     }
     json({ ok: true });
   });
@@ -57,6 +62,18 @@ async function eventually(condition: () => boolean) {
 function useCloudAsset() { config.slots[0].assets[0].path = "https://example.invalid/source.mp4"; }
 
 describe("remote lifecycle recovery", () => {
+  it("老服务器不能按 v5 预览开工，兼容模式回传后本机复检损坏文件", async () => {
+    mode = "download-damaged";
+    useCloudAsset();
+    const settings = await client.testConnection();
+    expect(settings).toMatchObject({ok: true, combinationPipelineVersion: 4});
+    await expect(client.start({...config, combinationAlgorithmVersion: 5})).rejects.toThrow("与预览不一致");
+    expect(jobs).toBe(0);
+    await client.start({...config, combinationAlgorithmVersion: 4, qualityCheck: true});
+    await eventually(() => client.getSnapshot().status === "completed");
+    expect(client.getSnapshot().qualityReviews).toMatchObject([{combinationId: "mix_0001", issues: ["音画质检未完成"]}]);
+  }, 10000);
+
   it("rejects 60 FPS before upload when the server does not advertise frame-rate support", async () => {
     config.videoProfile.frameRate = 60;
     await expect(client.start(config)).rejects.toThrow("暂不支持 60 FPS");
